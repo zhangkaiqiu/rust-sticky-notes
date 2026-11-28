@@ -1,0 +1,867 @@
+// 设置面板 —— 独立窗口（契约 02 §2 第 4 条）。
+// ================================================================
+// 本文件是**旧版 WebView 设置面板的逐项复刻**，事实源：
+//   * `src/SettingsWindow.tsx`（面板容器：按内容高度撑窗口、note-panel 表面色）
+//   * `src/components/SettingsPanel.tsx`（逐行 DOM：左标签 + 右控件）
+//   * `src/styles.css`（.note-panel / .note-range / .note-faint / .note-muted …）
+//   * `docs/slint-rewrite/03-visual-spec.md`（em 表、颜色透明度阶梯）
+//
+// 旧版实测（200% DPI，600×747 物理 = 300×373.5 逻辑），本文件逐项对齐：
+//   面板 300 宽、高度按内容（不写死）；标题「标题」；行式布局（左标签 + 右控件）；
+//   圆形色块 20px（选中 = box-shadow `0 0 0 2px surface, 0 0 0 3.5px accent`）；
+//   字号/主题是右对齐的小胶囊组；「透明度」「数据文件」；完整路径换行成 2 行；
+//   按钮是「图标 + 文字」的整行 hover，删除是红字无底。
+//
+// 三个关键机制：
+//
+// 1. **1em = 便签字号**（旧版 `--note-font-size` = 14/16/18）。面板里所有字号、
+//    图标、行高都是 em 派生，切字号档位时面板等比缩放、窗口高度跟着变
+//    （03-visual-spec §0 的坑：写死 px 就变成"只有正文变"）。
+//
+// 2. **不写死窗口高度**。旧版是 ResizeObserver 把内容高度报给 Rust 的
+//    `resize_settings_panel`；Slint 里等价做法是把 `content-h`（各行高之和）
+//    绑到 min/max/preferred-height —— winit 后端在约束变化时会把窗口夹到该尺寸
+//    （`adjust_window_size_to_satisfy_constraints`），于是内容变高（删除二次确认
+//    展开）窗口自己长高。
+//
+// 3. **行一律绝对定位、y 用常量累加**，不用 VerticalLayout。理由：布局会把
+//    子元素在交叉轴上拉伸、并且按子元素的实际外接框反推 min/preferred（雪球环
+//    溢出就会把行撑高，整列跟着漂）。旧版就是一张固定行高的纵向堆叠，绝对定位
+//    才能逐像素对上，也才能让 content-h 精确等于真实内容高。
+// ================================================================
+
+import { Themes, Metrics, Palette } from "theme.slint";
+
+/// 胶囊按钮（字号 / 主题共用）。
+///
+/// 旧版：`note-subtle-bg` 容器（icon/0.05、rounded-lg、p-0.5、gap-0.5）里放
+/// `px-1.5 py-[2px] text-[0.6875em] rounded-md` 的按钮，选中 `note-accent-bg`。
+component Chip inherits Rectangle {
+    in property <string> label;
+    /// 按钮宽 = 文字宽 + px-1.5(6px)×2。中文按 0.6875em/字估宽（实测误差 < 1px）。
+    in property <int> chars: 1;
+    in property <bool> selected: false;
+    in property <length> em: 16px;
+    in property <color> accent;
+    in property <color> on-accent;
+    in property <color> idle-color;
+    in property <color> hover-wash;
+    callback picked;
+
+    width: self.em * 0.6875 * self.chars + 12px;
+    height: self.em * 1.03125 + 4px;
+    border-radius: 6px;
+    background: self.selected
+        ? self.accent
+        : (chip-touch.has-hover ? self.hover-wash : transparent);
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        color: root.selected ? root.on-accent : root.idle-color;
+        font-size: root.em * 0.6875;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    chip-touch := TouchArea {
+        clicked => { root.picked(); }
+        mouse-cursor: pointer;
+    }
+}
+
+export component SettingsWindow inherits Window {
+    // ------------------------------------------------------------ 数据（in）
+    /// 便签 id。只用于 Rust 侧定位，UI 不解析。
+    in property <string> note-id: "";
+    in property <string> note-title: "便签";
+    in property <int> color-index: 0;
+    in property <bool> dark-mode: false;
+    in property <int> font-tier: 1;
+    in property <float> card-opacity: Metrics.default-opacity;
+
+    /// 透明度百分比文案。**由 Rust 生成**（`format!("{:.0}%", v*100.)`），
+    /// 不在 Slint 里做数字格式化——那边 `round`/`to-fixed` 的行为不如 Rust 确定。
+    in property <string> opacity-label: "97%";
+
+    /// store.json 的实际路径（portable 模式下是 exe 同级目录）
+    in property <string> store-path: "";
+    in property <bool> portable: false;
+
+    // ------------------------------------------------------------ 回调（out）
+    /// 改名：每次按键都报，Rust 侧做防抖落盘。
+    callback on-title-edited(title: string);
+    /// 配色 0–5
+    callback on-color-picked(index: int);
+    /// 深色 / 浅色
+    callback on-theme-picked(dark: bool);
+    /// 字号 0–2
+    callback on-font-picked(tier: int);
+    /// 透明度拖动中（实时预览，不落盘）
+    callback on-opacity-changed(value: float);
+    /// 透明度松手（落盘）
+    callback on-opacity-committed(value: float);
+    callback on-close;
+    /// 隐藏便签（从屏幕消失但数据保留）
+    callback on-hide-note;
+    /// 删除便签（不可恢复，需二次确认）
+    callback on-delete-note;
+
+    // ------------------------------------------------------------ 窗口
+    title: "便签设置";
+    no-frame: true;
+    background: transparent;
+
+    // ============================================================ 尺寸语言
+    /// 1em = 便签字号（14 / 16 / 18）
+    property <length> em: Metrics.font-px(self.font-tier);
+    /// 标题栏 / 「标题」「配色」「数据文件」= 0.625em
+    property <length> fs-label: self.em * 0.625;
+    /// 字号/主题/透明度标签、输入框、胶囊文字 = 0.6875em
+    property <length> fs-value: self.em * 0.6875;
+    /// 隐藏 / 删除 = 0.75em
+    property <length> fs-btn: self.em * 0.75;
+    /// 「数据文件」小标签 = 0.5625em
+    property <length> fs-tiny: self.em * 0.5625;
+
+    // ---- 行高（旧版逐行实测，全部 em 派生）
+    /// 标题栏：p-1 关闭按钮（0.75em 图标 + 8px）撑起来
+    property <length> h-head: self.em * 1.25;
+    /// 标签行：0.625em × line-height 1.5
+    property <length> h-label: self.em * 0.9375;
+    /// 输入框：1.5em + marge，旧版实测 24.5@md
+    property <length> h-input: self.em * 1.53125;
+    /// 圆形色块直径 1.25em
+    property <length> h-swatch: self.em * 1.25;
+    /// 胶囊行：组高（0.6875em×1.5 + 上下 2px）+ 行 py-1 上下 4px
+    property <length> h-seg: self.em * 2.03125;
+    /// 透明度块：标签行 + mt-1 间距 + 滑块热区
+    property <length> h-opacity: self.em * 2.75;
+    /// 隐藏 / 删除整行：py-1.5 上下 6px + 0.75em×1.5 文字
+    property <length> h-action: self.em * 1.875;
+    /// 删除二次确认块（py-1.5 + 文案 + mt-1.5 + 按钮行）
+    property <length> h-confirm: self.em * 3.640625;
+    /// 删除位当前高度：确认态更高，窗口跟着长高
+    property <length> h-delete: self.confirming == 0 ? self.h-action : self.h-confirm;
+    /// 数据文件块：`py-1.5` 上下 6px + 小标签行 + 路径行数。
+    ///
+    /// 旧版 DOM（`SettingsPanel.tsx` 末尾）：
+    ///   `<div class="note-subtle-bg mt-1 rounded-md px-2 py-1.5">`
+    ///     `<div class="note-label text-[0.5625em] ...">数据文件</div>`
+    ///     `<div class="note-muted break-all text-[0.625em] leading-snug">路径</div>`
+    ///   `</div>`
+    /// → 高度 = `6 + 6`（py-1.5）
+    ///        + `0.5625em × 1.5`（标签行，继承 body 的 leading）
+    ///        + `0.625em × 1.375 × 行数`（`leading-snug`）
+    ///
+    /// **行数 = 2**，不是 3。本机路径
+    /// `C:\Users\kaiqiu\AppData\Roaming\com.ruststicky.notes\store.json`
+    /// 在插入 U+200B 之后只在 `...notes\` 之后折一次（实测截图确认）。
+    /// 之前按 3 行给（`em * 4.90625`）多留了一整行 ≈ 13.75px，
+    /// 表现就是"数据文件块底色比内容高出一截"（用户实测 Bug 3）。
+    ///
+    /// 于是：`12px + 0.84375em + 1.71875em = em * 2.5625 + 12px`
+    /// （md / em=16 → 53px；旧版实测 53px，对齐）。
+    property <length> h-data: self.em * 2.5625 + 12px;
+
+    // ---- 行 y 偏移（相对面板**内容原点**，即边框 1px + 内边距 8px 之后）
+    // 逐行累加，间距就是旧版的 mb-1 / pb-1.5 / pb-1 / my-1 换算值。
+    property <length> t-title: self.h-head + 4px;                            // mb-1
+    property <length> t-input: self.t-title + self.h-label + 6px;            // pb-1.5
+    property <length> t-color: self.t-input + self.h-input + 4px;            // pb-1
+    property <length> t-swatch: self.t-color + self.h-label + 4px;           // pb-1
+    property <length> t-font: self.t-swatch + self.h-swatch + 6px;           // pb-1.5
+    property <length> t-theme: self.t-font + self.h-seg;
+    property <length> t-opacity: self.t-theme + self.h-seg + 2px;            // pt-0.5
+    property <length> t-divider: self.t-opacity + self.h-opacity + 4px;      // my-1 上
+    property <length> t-hide: self.t-divider + 1px + 5.5px;                  // my-1 下
+    property <length> t-delete: self.t-hide + self.h-action;
+    property <length> t-data: self.t-delete + self.h-delete + 4px;           // mt-1
+    property <length> t-end: self.t-data + self.h-data;
+
+    /// 内容总高。**窗口高度就是它**，没有任何写死的 504/373。
+    /// 9px = 上边框 + p-2；末尾 3.5px 是下内边距（旧版实测到卡片底只有 3.5）。
+    property <length> content-h: 9px + self.t-end + 3.5px;
+
+    min-width: 300px;
+    max-width: 300px;
+    preferred-width: 300px;
+    // 高度跟着内容走（等价于旧版 resize_settings_panel）
+    min-height: self.content-h;
+    max-height: self.content-h;
+    preferred-height: self.content-h;
+
+    // ============================================================ 派生外观
+    property <Palette> pal: Themes.get(self.color-index, self.dark-mode);
+    property <float> alpha: max(Metrics.min-opacity, min(1.0, self.card-opacity));
+
+    // 旧版**两者刻意不相等**，但用户明确要求"两边透明度完全一致"，
+    // 所以这里不再套 0.9 下限——面板底色与便签卡片用**同一个** `alpha`。
+    //
+    // 参考：旧版 `--note-panel-alpha: Math.max(style.opacity, 0.9)` 是为了
+    // "便签可以很透，但设置面板必须保持可读"。改成一致之后，把透明度拉到
+    // 35% 时面板里的色块 / 滑块也会跟着变淡——这是用户要的视觉效果。
+    // Controls 的可读性由各自的文字色（label/muted 等，不乘 alpha）保证，
+    // 与底色透明度无关。
+    property <color> card-bg: self.pal.surface.transparentize(1.0 - self.alpha);
+    /// 面板描边：与便签卡片**完全同一条公式** `border / (alpha × 0.16)`。
+    ///
+    /// 旧版 `.note-panel` 写的是 `border / 0.16`（**不乘 alpha**），
+    /// 于是便签降到 40% 时面板边框还是 16% 实色，两者一眼就能看出不一样。
+    /// 现在统一走 `Metrics.card-edge-alpha`，边框跟着透明度一起降。
+    property <color> card-border: self.pal.border.transparentize(1.0 - self.alpha * Metrics.card-edge-alpha);
+    /// .note-divider：`border / (alpha × 0.11)`
+    property <color> divider: self.pal.border.transparentize(1.0 - self.alpha * 0.11);
+    /// .note-subtle-bg：`icon / (alpha × 0.05)`
+    property <color> subtle-bg: self.pal.icon.transparentize(1.0 - self.alpha * 0.05);
+    /// .note-title-input 底色：`icon / (alpha × 0.08)`
+    property <color> field-bg: self.pal.icon.transparentize(1.0 - self.alpha * 0.08);
+    /// .note-hover:hover：`icon / (alpha × 0.09)`
+    property <color> hover-wash: self.pal.icon.transparentize(1.0 - self.alpha * 0.09);
+    /// .note-label：`icon / 0.45`
+    property <color> label-color: self.pal.icon.transparentize(0.55);
+    /// .note-muted：`muted / 0.8`
+    property <color> muted-color: self.pal.muted.transparentize(0.2);
+    /// .note-faint：`icon / 0.40`
+    property <color> faint-color: self.pal.icon.transparentize(0.6);
+    /// .note-icon-btn：`icon / 0.55`
+    property <color> icon-color: self.pal.icon.transparentize(0.45);
+    /// .note-icon-btn:hover：`icon / 0.82`
+    property <color> icon-hover: self.pal.icon.transparentize(0.18);
+
+    /// 危险操作的二次确认态：0=无 2=确认删除
+    in-out property <int> confirming: 0;
+
+    /// 标题草稿。用户打字写它，Rust 换便签时回写它。
+    ///
+    /// 用 `<=>` 双向绑定 TextInput.text：单向 `text: xxx` 会在用户第一次输入时
+    /// 被 TextInput 打断（内部赋值会移除绑定），之后外部改值就同步不过来了。
+    in-out property <string> title-draft: "";
+    changed note-title => {
+        if (self.title-draft != self.note-title) {
+            self.title-draft = self.note-title;
+        }
+    }
+    init => { self.title-draft = self.note-title; }
+
+    /// 透明度滑块的归一化位置（旧版 input[type=range] min=35 max=100 的映射）
+    property <float> opacity-frac:
+        min(1.0, max(0.0, (self.alpha - Metrics.min-opacity) / (1.0 - Metrics.min-opacity)));
+
+    /// 行左右边界：旧版面板 p-2(8) + 行 px-2(8)，左右对称。实测 300 宽里
+    /// 内容区是 14..286（输入框描边实测），所以行贴边 14、宽 272。
+    property <length> row-x: 14px;
+    property <length> row-w: 300px - 28px;
+
+    // ============================================================ 卡片
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 12px;            // 旧版 rounded-xl
+        background: root.card-bg;
+        border-width: 1px;
+        border-color: root.card-border;
+        clip: true;
+
+        // ====================================================== 标题栏 + 关闭
+        Rectangle {
+            x: root.row-x;
+            y: 9px;
+            width: root.row-w;
+            height: root.h-head;
+            background: transparent;
+
+            // 整条标题栏可拖动（旧版 data-tauri-drag-region）
+            WindowMoveArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+            }
+
+            // 「便签设置」：0.625em / 600 / tracking-0.14em / icon-0.45
+            Text {
+                x: 0;
+                y: 0;
+                width: parent.width - root.h-head;
+                height: parent.height;
+                text: "便签设置";
+                color: root.label-color;
+                font-size: root.fs-label;
+                font-weight: 600;
+                letter-spacing: root.em * 0.14;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // 关闭：p-1 圆形热区 + 0.75em 图标（旧版 note-icon-btn）
+            Rectangle {
+                x: parent.width - root.h-head;
+                y: 0;
+                width: root.h-head;
+                height: root.h-head;
+                border-radius: 999px;
+                background: close-touch.has-hover ? root.hover-wash : transparent;
+
+                Path {
+                    x: (parent.width - root.em * 0.75) / 2;
+                    y: (parent.height - root.em * 0.75) / 2;
+                    width: root.em * 0.75;
+                    height: root.em * 0.75;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    stroke: close-touch.has-hover ? root.icon-hover : root.icon-color;
+                    stroke-width: root.em * 0.08333;
+                    stroke-line-cap: round;
+                    fill: transparent;
+                    commands: "M 6 6 L 18 18 M 18 6 L 6 18";
+                }
+
+                close-touch := TouchArea {
+                    clicked => { root.on-close(); }
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+
+        // ====================================================== 标题（左标签）
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-title;
+            width: root.row-w;
+            height: root.h-label;
+            text: "标题";
+            color: root.label-color;
+            font-size: root.fs-label;
+            font-weight: 600;
+            letter-spacing: root.em * 0.14;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // 输入框：旧版 .note-title-input（底 icon/0.08、圆角 3、`outline: 1px accent/0.55`）
+        // Chrome 的 outline 画在盒子外、叠加 3px radius 后视觉是 ~7px 圆角 1px 描边，
+        // 这里按实测画：1px accent 描边 + 半径 7 + 内填 icon/0.08。
+        Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-input;
+            width: root.row-w;
+            height: root.h-input;
+            background: transparent;
+
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                border-radius: 7px;
+                background: root.field-bg;
+                border-width: 1px;
+                border-color: title-input.has-focus
+                    ? root.pal.accent.transparentize(0.3)
+                    : root.pal.accent.transparentize(0.45);
+
+                title-input := TextInput {
+                    x: 5px;                 // 旧版 padding 1px 2px + 描边，实测文字起 20（行内 +6）
+                    y: 0;
+                    width: parent.width - 10px;
+                    height: parent.height;
+                    single-line: true;
+                    vertical-alignment: center;
+                    font-size: root.fs-value;
+                    color: root.pal.text;
+                    selection-background-color: root.pal.accent.transparentize(0.55);
+                    selection-foreground-color: root.pal.on-accent;
+
+                    // 双向绑定：用户输入与 Rust 回写都走同一条路，绑定不会被打断。
+                    text <=> root.title-draft;
+                    edited => { root.on-title-edited(self.text); }
+                }
+            }
+        }
+
+        // ====================================================== 配色（左标签）
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-color;
+            width: root.row-w;
+            height: root.h-label;
+            text: "配色";
+            color: root.label-color;
+            font-size: root.fs-label;
+            font-weight: 600;
+            letter-spacing: root.em * 0.14;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // 6 个**圆形**色块：直径 1.25em，旧版 justify-between 在行内均分。
+        // 选中态 = box-shadow `0 0 0 2px surface, 0 0 0 3.5px accent`
+        // → 外圈比色块大 7px（2px 底色环 + 1.5px 强调环）。
+        Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-swatch;
+            width: root.row-w;
+            height: root.h-swatch;
+            background: transparent;
+
+            for i in 6 : Rectangle {
+                property <Palette> swatch: Themes.get(i, root.dark-mode);
+                property <length> dot: root.em * 1.25;
+                property <length> ring: self.dot + 7px;
+                // 旧版实测：首点中心 27、末点中心 273（行 14..286）→ 两端各内缩 13
+                property <length> cx: self.dot / 2 + 3px
+                    + (i * (root.row-w - self.dot - 6px)) / 5;
+
+                x: self.cx - self.ring / 2;
+                y: 0;
+                width: self.ring;
+                height: self.ring;
+                background: transparent;
+
+                // 选中外圈（先声明 = 先画，色块画在它上面）
+                if root.color-index == i : Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: 999px;
+                    background: root.pal.accent;
+
+                    Rectangle {
+                        x: 1.5px;
+                        y: 1.5px;
+                        width: parent.width - 3px;
+                        height: parent.height - 3px;
+                        border-radius: 999px;
+                        background: root.pal.surface;
+                    }
+                }
+
+                // 色块本体：底色 = 该配色 surface，描边 = border/0.45
+                Rectangle {
+                    x: (parent.width - parent.dot) / 2;
+                    y: (parent.height - parent.dot) / 2;
+                    width: parent.dot;
+                    height: parent.dot;
+                    border-radius: 999px;
+                    background: swatch.surface;
+                    border-width: 1px;
+                    border-color: swatch.border.transparentize(0.55);
+                }
+
+                swatch-touch := TouchArea {
+                    clicked => { root.on-color-picked(i); }
+                    mouse-cursor: pointer;
+                }
+            }
+        }
+
+        // ====================================================== 字号（右胶囊）
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-font;
+            width: root.row-w;
+            height: root.h-seg;
+            text: "字号";
+            color: root.muted-color;
+            font-size: root.fs-value;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        font-group := Rectangle {
+            // 组宽 = p-0.5(2)×2 + 3 个 1 字胶囊 + gap-0.5(2)×2
+            property <length> chip-w: root.em * 0.6875 + 12px;
+            property <length> group-w: 4px + 3 * self.chip-w + 4px;
+
+            x: root.row-x + root.row-w - self.group-w;
+            y: 9px + root.t-font + (root.h-seg - root.em * 1.03125 - 8px) / 2;
+            width: self.group-w;
+            height: root.em * 1.03125 + 8px;
+            border-radius: 8px;
+            background: root.subtle-bg;
+
+            for tier[i] in 3 : Chip {
+                x: 2px + i * (font-group.chip-w + 2px);
+                y: 2px;
+                em: root.em;
+                accent: root.pal.accent;
+                on-accent: root.pal.on-accent;
+                idle-color: root.muted-color;
+                hover-wash: root.hover-wash;
+                label: Metrics.font-label(i);
+                chars: 1;
+                selected: root.font-tier == i;
+                picked => { root.on-font-picked(i); }
+            }
+        }
+
+        // ====================================================== 主题（右胶囊）
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-theme;
+            width: root.row-w;
+            height: root.h-seg;
+            text: "主题";
+            color: root.muted-color;
+            font-size: root.fs-value;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        theme-group := Rectangle {
+            // 组宽 = p-0.5(2)×2 + 2 个 2 字胶囊 + gap-0.5(2)
+            property <length> chip-w: root.em * 1.375 + 12px;
+            property <length> group-w: 4px + 2 * self.chip-w + 2px;
+
+            x: root.row-x + root.row-w - self.group-w;
+            y: 9px + root.t-theme + (root.h-seg - root.em * 1.03125 - 8px) / 2;
+            width: self.group-w;
+            height: root.em * 1.03125 + 8px;
+            border-radius: 8px;
+            background: root.subtle-bg;
+
+            for dark[i] in [false, true] : Chip {
+                x: 2px + i * (theme-group.chip-w + 2px);
+                y: 2px;
+                em: root.em;
+                accent: root.pal.accent;
+                on-accent: root.pal.on-accent;
+                idle-color: root.muted-color;
+                hover-wash: root.hover-wash;
+                label: dark ? "深色" : "浅色";
+                chars: 2;
+                selected: root.dark-mode == dark;
+                picked => { root.on-theme-picked(dark); }
+            }
+        }
+
+        // ====================================================== 透明度
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-opacity;
+            width: root.row-w;
+            height: root.em * 0.9375;
+            text: "透明度";
+            color: root.muted-color;
+            font-size: root.fs-value;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // 百分比：note-faint（icon/0.4），右对齐
+        Text {
+            x: root.row-x;
+            y: 9px + root.t-opacity;
+            width: root.row-w;
+            height: root.fs-label * 1.5;
+            text: root.opacity-label;
+            color: root.faint-color;
+            font-size: root.fs-label;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        // 轨道：icon/0.18（旧版 .note-range 的 background，没有"已填充"段）
+        Rectangle {
+            property <length> track-x: root.row-x + 3px;
+            property <length> track-w: root.row-w - 6px;
+            property <length> track-y: 9px + root.t-opacity + root.em * 1.921875;
+
+            x: self.track-x;
+            y: self.track-y;
+            width: self.track-w;
+            height: 4px;
+            border-radius: 999px;
+            background: root.pal.icon.transparentize(0.82);
+        }
+
+        // 手柄：0.8125em 圆点 + 2px 面板底色描边（旧版 ::-webkit-slider-thumb 13px）
+        Rectangle {
+            property <length> knob: root.em * 0.8125;
+            property <length> track-w-2: root.row-w - 6px;
+
+            x: root.row-x + 3px + self.track-w-2 * root.opacity-frac - self.knob / 2;
+            y: 9px + root.t-opacity + root.em * 1.921875 + 2px - self.knob / 2;
+            width: self.knob;
+            height: self.knob;
+            border-radius: 999px;
+            background: root.pal.accent;
+            border-width: 2px;
+            border-color: root.pal.surface;
+        }
+
+        opacity-touch := TouchArea {
+            x: root.row-x + 3px;
+            y: 9px + root.t-opacity + root.em * 1.921875 - 9px;
+            width: root.row-w - 6px;
+            height: 22px;
+            mouse-cursor: pointer;
+
+            // 绝对坐标算值，不做 delta 累加（旧版 Slider 的结论）
+            moved => {
+                if (self.pressed && self.width > 0px) {
+                    let next = min(1.0, max(Metrics.min-opacity,
+                        Metrics.min-opacity
+                        + (1.0 - Metrics.min-opacity) * (self.mouse-x / self.width)));
+                    root.on-opacity-changed(next);
+                }
+            }
+            clicked => {
+                if (self.width > 0px) {
+                    let next = min(1.0, max(Metrics.min-opacity,
+                        Metrics.min-opacity
+                        + (1.0 - Metrics.min-opacity) * (self.mouse-x / self.width)));
+                    root.on-opacity-changed(next);
+                    root.on-opacity-committed(next);
+                }
+            }
+            pointer-event(event) => {
+                // 松手落盘：拖动结束时把当前值固化
+                if (event.kind == PointerEventKind.up
+                    && event.button == PointerEventButton.left) {
+                    root.on-opacity-committed(root.alpha);
+                }
+            }
+        }
+
+        // ====================================================== 分割线
+        Rectangle {
+            x: root.row-x - 5px;
+            y: 9px + root.t-divider;
+            width: root.row-w + 10px;
+            height: 1px;
+            background: root.divider;
+        }
+
+        // ====================================================== 隐藏到托盘
+        Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-hide;
+            width: root.row-w;
+            height: root.h-action;
+            border-radius: 8px;
+            background: hide-touch.has-hover ? root.hover-wash : transparent;
+
+            // 托盘图标（旧版 TrayIcon：向下箭头 + 托盘盘口）
+            Path {
+                x: 8px;
+                y: (parent.height - root.em * 0.875) / 2;
+                width: root.em * 0.875;
+                height: root.em * 0.875;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.faint-color;
+                stroke-width: root.em * 0.065625;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+                commands: "M 4 13 L 4 18 A 2 2 0 0 0 6 20 L 18 20 A 2 2 0 0 0 20 18 L 20 13 M 12 4 L 12 13 M 8.5 9.5 L 12 13 L 15.5 9.5";
+            }
+
+            Text {
+                x: 8px + root.em * 0.875 + 4px;
+                y: 0;
+                width: parent.width - (8px + root.em * 0.875 + 4px);
+                height: parent.height;
+                text: "隐藏到托盘";
+                color: root.muted-color;
+                font-size: root.fs-btn;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            hide-touch := TouchArea {
+                // 旧版：点一下直接隐藏（没有二次确认）
+                clicked => { root.on-hide-note(); }
+                mouse-cursor: pointer;
+            }
+        }
+
+        // ====================================================== 删除此便签（红字无底）
+        if root.confirming == 0 : Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-delete;
+            width: root.row-w;
+            height: root.h-action;
+            border-radius: 8px;
+            background: del-touch.has-hover
+                ? root.pal.danger.transparentize(0.9)
+                : transparent;
+
+            // 垃圾桶图标（旧版 TrashIcon）
+            Path {
+                x: 8px;
+                y: (parent.height - root.em * 0.875) / 2;
+                width: root.em * 0.875;
+                height: root.em * 0.875;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.pal.danger;
+                stroke-width: root.em * 0.065625;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+                commands: "M 4 7 L 20 7 M 9 7 L 9 5.5 A 1.5 1.5 0 0 1 10.5 4 L 13.5 4 A 1.5 1.5 0 0 1 15 5.5 L 15 7 M 6.5 7 L 7.3 18.2 A 1.8 1.8 0 0 0 9.1 20 L 14.9 20 A 1.8 1.8 0 0 0 16.7 18.2 L 17.5 7 M 10.5 11 L 10.5 16 M 13.5 11 L 13.5 16";
+            }
+
+            Text {
+                x: 8px + root.em * 0.875 + 4px;
+                y: 0;
+                width: parent.width - (8px + root.em * 0.875 + 4px);
+                height: parent.height;
+                text: "删除此便签";
+                color: root.pal.danger;
+                font-size: root.fs-btn;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            del-touch := TouchArea {
+                clicked => { root.confirming = 2; }
+                mouse-cursor: pointer;
+            }
+        }
+
+        // 二次确认（就地展开，不弹模态——模态要再开一个窗口，不划算）
+        if root.confirming != 0 : Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-delete;
+            width: root.row-w;
+            height: root.h-confirm;
+            border-radius: 8px;
+            background: root.subtle-bg;
+
+            Text {
+                x: 8px;
+                y: 6px;
+                width: parent.width - 16px;
+                height: root.fs-value * 1.5;
+                text: "删除后无法恢复，确认删除这张便签？";
+                color: root.pal.text;
+                font-size: root.fs-value;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                x: parent.width - 84px - 8px;
+                y: 6px + root.fs-value * 1.5 + 6px;
+                width: 84px;
+                height: root.fs-value * 1.5 + 6px;
+                spacing: 6px;
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: cancel-touch.has-hover ? root.hover-wash : transparent;
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "取消";
+                        color: root.muted-color;
+                        font-size: root.fs-value;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    cancel-touch := TouchArea {
+                        clicked => { root.confirming = 0; }
+                        mouse-cursor: pointer;
+                    }
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: confirm-touch.has-hover
+                        ? root.pal.danger.transparentize(0.9)
+                        : transparent;
+                    border-width: 1px;
+                    border-color: root.pal.danger.transparentize(0.55);
+
+                    Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: "删除";
+                        color: root.pal.danger;
+                        font-size: root.fs-value;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    confirm-touch := TouchArea {
+                        clicked => {
+                            root.on-delete-note();
+                            root.confirming = 0;
+                        }
+                        mouse-cursor: pointer;
+                    }
+                }
+            }
+        }
+
+        // ====================================================== 数据文件（完整路径 P0）
+        // 旧版：note-subtle-bg + rounded-md + px-2 py-1.5，里面「数据文件」小标签
+        // 加路径（`break-all` → 折成 2 行，**完整可见**）。
+        Rectangle {
+            x: root.row-x;
+            y: 9px + root.t-data;
+            width: root.row-w;
+            height: root.h-data;
+            border-radius: 6px;
+            background: root.subtle-bg;
+
+            Text {
+                x: 8px;
+                y: 6px;
+                width: parent.width - 16px;
+                height: root.fs-tiny * 1.5;
+                text: root.portable ? "数据文件（便携模式）" : "数据文件";
+                color: root.label-color;
+                font-size: root.fs-tiny;
+                letter-spacing: root.em * 0.12;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            // **不许 `overflow: elide`**：那会让 Slint 先按单行裁掉，路径只剩
+            // `\Users\kaiqiu\...`。这里只留 wrap，让它在容器宽度内折行。
+            //
+            // 路径折行：旧版是 CSS `break-all`（**任意字符**都能断）。
+            //
+            // Slint 的 `wrap: word-wrap` 只在**词边界**断，而 `C:\Users\...`
+            // 整串没有空格 = 一个大"词"，回退到任意位置时恰好断在 `C:` 后面，
+            // 于是 `C:` 被单独挤成一行（用户实测反馈）。
+            // `wrap: char-wrap` 是 break-all 的等价物，但 Slint 文档明确写着
+            // **只支持 Qt 与 Software 渲染器**，本工程用 femtovg，用不了。
+            //
+            // 所以由 Rust 侧在路径分隔符后插入 **U+200B 零宽空格**（见 `app.rs`
+            // 的 `breakable_path`），把断点主动放在 `\` 之后 —— 视觉上与
+            // `break-all` 一致，且不会把 `C:` 孤立出来。
+            Text {
+                x: 8px;
+                y: 6px + root.fs-tiny * 1.5;
+                width: parent.width - 16px;
+                height: parent.height - 6px - root.fs-tiny * 1.5 - 6px;
+                text: root.store-path;
+                color: root.muted-color;
+                font-size: root.fs-label;
+                // 旧版是 CSS `leading-snug` = 行高 **1.375 × 字号**。
+                //
+                // ⚠️ Slint 的 `line-height-factor` 是乘在**自然行高**上的，而自然
+                // 行高实测是 **1.344 × 字号**（不是 1.2，见 note.slint 正文那段推导）。
+                // 所以这里不能直接写 1.375——那会变成 1.375 × 1.344 = **1.848**
+                // 倍字号，比旧版高 34%。后果正是用户看到的"数据文件块底色偏高、
+                // 路径第二行被块底裁掉"：两行实际要 36.96px，容器只给了 27.5px。
+                // 正确换算是 1.375 / 1.344 ≈ 1.023。
+                line-height-factor: 1.023;
+                wrap: word-wrap;
+                vertical-alignment: top;
+            }
+        }
+    }
+}

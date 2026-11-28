@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
     rust-sticky-notes 窗口层级回归断言（一键、无人工、失败返回非 0）。
@@ -26,7 +26,7 @@
     结束时清理：关掉自己启动的记事本、恢复改动过的置顶状态、删除自己建的临时便签。
 
 .PARAMETER Exe
-    被断言的 exe。默认 <仓库>\src-tauri\target\release\rust-sticky-notes.exe
+    被断言的 exe。默认 <仓库>\target\release\rust-sticky-notes.exe
 
 .PARAMETER TimeoutSec
     单次命令等待结果文件的超时（秒）。默认 10。
@@ -352,9 +352,9 @@ function Resolve-StickyExe {
         return (Resolve-Path -LiteralPath $candidate).Path
     }
     $repo = Split-Path -Parent $PSScriptRoot
-    $default = Join-Path $repo 'src-tauri\target\release\rust-sticky-notes.exe'
+    $default = Join-Path $repo 'target\release\rust-sticky-notes.exe'
     if (Test-Path -LiteralPath $default) { return $default }
-    throw "找不到 release exe：$default`n先跑 npm run tauri build -- --no-bundle，或用 -Exe 指定路径。"
+    throw "找不到 release exe：$default`n先跑 cargo build --release，或用 -Exe 指定路径。"
 }
 
 function Ensure-StickyRunning {

@@ -1,0 +1,250 @@
+// 便签外观的**唯一**事实源：6 套配色 × 深浅两套 + 字号三档 + 透明度范围。
+// ================================================================
+// 色值逐字搬自旧工程 `src/theme.ts` 的 PALETTES，一个字节都不许自己调。
+// 旧工程用 "R G B" 三段通道值（好在 CSS 里叠 alpha），这里转成 Slint 的
+// `rgb(R, G, B)`；透明度不烤进颜色，而是由使用方按 `opacity` 现算——
+// 因为透明度是**每张便签自己的状态**，色板是常量，两者必须能自由组合。
+//
+// 约定（与旧版一致，别改）：
+//   * alpha 只作用于卡片底色 surface 与边框 border；
+//   * 文字 text / muted、图标 icon、强调 accent、危险 danger 用固定 alpha，
+//     低透明度下依然清晰可读。
+// ================================================================
+
+/// 一套配色在某个深浅主题下的 8 个颜色槽。
+///
+/// 字段名与旧工程 CSS 变量一一对应：
+/// `text`/`muted`/`icon`/`accent`/`onAccent`/`danger` → 同名变量，
+/// `surface` 是卡片底色、`border` 是描边与分割线的基色。
+export struct Palette {
+    /// 卡片底色（受 note.opacity 影响）
+    surface: color,
+    /// 描边 / 分割线基色（受 note.opacity 影响）
+    border: color,
+    /// 正文文字
+    text: color,
+    /// 次要文字
+    muted: color,
+    /// 图标、标题、标签
+    icon: color,
+    /// 强调色（滑块、选中态、分割线 hover）
+    accent: color,
+    /// 强调底色上的前景色
+    on-accent: color,
+    /// 危险操作（删除）
+    danger: color,
+}
+
+/// 色板查询表。用法：`Themes.get(note.color-index, note.dark).surface`
+///
+/// 下标就是配色 id（`0`=cream `1`=mint `2`=rose `3`=sky `4`=sand `5`=graphite），
+/// 与 `store.rs` 的 `COLORS` 数组顺序严格一致；越界一律回落 cream，
+/// 保证手改坏 JSON 也不会渲染成透明。
+export global Themes {
+    // ------------------------------------------------ cream 奶油
+    out property <Palette> cream-light: {
+        surface: rgb(255, 248, 214),
+        border: rgb(120, 53, 15),
+        text: rgb(41, 37, 36),
+        muted: rgb(120, 113, 108),
+        icon: rgb(120, 53, 15),
+        accent: rgb(245, 158, 11),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> cream-dark: {
+        surface: rgb(42, 38, 34),
+        border: rgb(174, 148, 104),
+        text: rgb(243, 235, 221),
+        muted: rgb(185, 172, 152),
+        icon: rgb(216, 194, 156),
+        accent: rgb(224, 166, 60),
+        on-accent: rgb(26, 21, 14),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ mint 薄荷
+    out property <Palette> mint-light: {
+        surface: rgb(228, 243, 231),
+        border: rgb(6, 78, 59),
+        text: rgb(28, 58, 44),
+        muted: rgb(91, 122, 106),
+        icon: rgb(16, 101, 74),
+        accent: rgb(52, 168, 124),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> mint-dark: {
+        surface: rgb(34, 48, 41),
+        border: rgb(127, 185, 159),
+        text: rgb(232, 244, 236),
+        muted: rgb(170, 198, 184),
+        icon: rgb(154, 211, 185),
+        accent: rgb(77, 190, 146),
+        on-accent: rgb(16, 28, 22),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ rose 樱粉
+    out property <Palette> rose-light: {
+        surface: rgb(251, 230, 233),
+        border: rgb(131, 24, 67),
+        text: rgb(61, 31, 42),
+        muted: rgb(138, 91, 106),
+        icon: rgb(159, 18, 57),
+        accent: rgb(228, 99, 138),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> rose-dark: {
+        surface: rgb(51, 35, 42),
+        border: rgb(192, 142, 158),
+        text: rgb(247, 231, 235),
+        muted: rgb(201, 169, 179),
+        icon: rgb(226, 165, 183),
+        accent: rgb(233, 122, 158),
+        on-accent: rgb(32, 18, 23),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ sky 天蓝
+    out property <Palette> sky-light: {
+        surface: rgb(230, 240, 251),
+        border: rgb(30, 58, 138),
+        text: rgb(27, 43, 64),
+        muted: rgb(91, 110, 133),
+        icon: rgb(29, 78, 137),
+        accent: rgb(59, 130, 196),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> sky-dark: {
+        surface: rgb(32, 43, 56),
+        border: rgb(129, 158, 190),
+        text: rgb(230, 239, 249),
+        muted: rgb(169, 189, 211),
+        icon: rgb(158, 196, 232),
+        accent: rgb(90, 169, 230),
+        on-accent: rgb(16, 26, 36),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ sand 沙金
+    out property <Palette> sand-light: {
+        surface: rgb(245, 233, 207),
+        border: rgb(120, 87, 30),
+        text: rgb(59, 50, 32),
+        muted: rgb(124, 108, 76),
+        icon: rgb(138, 106, 36),
+        accent: rgb(201, 154, 46),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> sand-dark: {
+        surface: rgb(50, 44, 34),
+        border: rgb(189, 163, 118),
+        text: rgb(243, 234, 216),
+        muted: rgb(198, 183, 156),
+        icon: rgb(217, 191, 140),
+        accent: rgb(216, 172, 76),
+        on-accent: rgb(28, 23, 15),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ graphite 石墨
+    out property <Palette> graphite-light: {
+        surface: rgb(236, 236, 237),
+        border: rgb(82, 82, 91),
+        text: rgb(39, 39, 42),
+        muted: rgb(98, 98, 107),
+        icon: rgb(63, 63, 70),
+        accent: rgb(113, 113, 122),
+        on-accent: rgb(255, 255, 255),
+        danger: rgb(220, 38, 38),
+    };
+    out property <Palette> graphite-dark: {
+        surface: rgb(38, 38, 42),
+        border: rgb(142, 142, 152),
+        text: rgb(236, 236, 240),
+        muted: rgb(173, 173, 182),
+        icon: rgb(198, 198, 206),
+        accent: rgb(156, 163, 175),
+        on-accent: rgb(24, 24, 27),
+        danger: rgb(248, 113, 113),
+    };
+
+    // ------------------------------------------------ 查询
+
+    /// 配色 id（0–5，越界回落 cream）+ 是否深色 → 该套色板。
+    ///
+    /// 刻意写成"属性取值"而不是在函数里拼 struct 字面量：色板必须是**常量**，
+    /// 让编译器把 12 套色板全部内联成常量，运行期只剩一次分支，零分配。
+    public pure function get(color-id: int, dark: bool) -> Palette {
+        if (color-id == 1) {
+            return dark ? self.mint-dark : self.mint-light;
+        }
+        if (color-id == 2) {
+            return dark ? self.rose-dark : self.rose-light;
+        }
+        if (color-id == 3) {
+            return dark ? self.sky-dark : self.sky-light;
+        }
+        if (color-id == 4) {
+            return dark ? self.sand-dark : self.sand-light;
+        }
+        if (color-id == 5) {
+            return dark ? self.graphite-dark : self.graphite-light;
+        }
+        return dark ? self.cream-dark : self.cream-light;
+    }
+}
+
+/// 几何 / 字号常量。**所有字面量只许出现在这里**，其它 .slint 文件一律引用，
+/// 免得再出现旧版"标题栏 40px、按钮组自己写 36px"那种两个源打架。
+export global Metrics {
+    /// 标题栏高度 = 折叠态窗口高度 = 40 逻辑像素（契约 02 §2 第 1 条）。
+    out property <length> bar-height: 40px;
+    /// 正文区 / 待办区之间分割线的热区高度。
+    out property <length> splitter-height: 9px;
+    /// 正文区最小高度。
+    out property <length> min-text: 72px;
+    /// 待办区最小高度。
+    out property <length> min-todo: 88px;
+    /// 卡片圆角。旧版 CSS 是 `rounded-[18px]`（见 03-visual-spec §4）。
+    out property <length> radius: 18px;
+
+    /// 透明度阶梯（旧版 styles.css / 03-visual-spec §8）。
+    /// 注意：这几个 alpha 都还要再乘便签自己的 `card-alpha`，不是最终值。
+    /// 卡片描边：`border / (alpha × 0.16)`——极淡，靠色差分层而不是描边。
+    out property <float> card-edge-alpha: 0.16;
+    /// 正文/待办分割线：`border / (alpha × 0.11)`。
+    out property <float> divider-alpha: 0.11;
+
+    /// 透明度下限 / 默认值（与 store.rs 的 MIN_OPACITY / DEFAULT_OPACITY 同源）。
+    out property <float> min-opacity: 0.35;
+    out property <float> default-opacity: 0.97;
+    /// 低于这个透明度时补一圈内描边，帮助辨认卡片边界（旧版行为）。
+    out property <float> edge-hint-below: 0.6;
+
+    /// 字号档位：0=小 1=中 2=大 → 14 / 16 / 18 逻辑像素。
+    public pure function font-px(tier: int) -> length {
+        if (tier <= 0) {
+            return 14px;
+        }
+        if (tier >= 2) {
+            return 18px;
+        }
+        return 16px;
+    }
+
+    /// 字号档位的中文名，用于右下角浮出的「字号：中」提示。
+    public pure function font-label(tier: int) -> string {
+        if (tier <= 0) {
+            return "小";
+        }
+        if (tier >= 2) {
+            return "大";
+        }
+        return "中";
+    }
+}

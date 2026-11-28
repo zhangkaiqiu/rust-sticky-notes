@@ -1,0 +1,1666 @@
+// 便签窗口 —— 严格复刻旧版 WebView 的视觉（唯一事实源：docs/slint-rewrite/03-visual-spec.md）。
+// ================================================================
+// 组织原则：
+//
+// 1. **一切都是 em**：`font-px` 是便签字号（14/16/18），所有字号、图标、间距都是它的倍数，
+//    所以切字号档位时整张便签等比缩放。**不许再出现 `max(10px, …)`**——那会把三档
+//    里两档压成同一个 10px，正是旧版"文字大小不统一"的根因（03-visual-spec §0）。
+// 2. **几何只有一处字面量**：40px 标题栏 / 9px 分割线 / 72·88px 下限都来自 `Metrics`；
+//    没有 `collapsed ? A : B` 的几何分支（配色/文案可以分支，几何一律不许）。
+// 3. **图钉 + 齿轮在卡片外面**（旧版 App.tsx 的 z-20 浮动按钮组）：便签被拖窄时不会被
+//    挤出、更不会被卡片的 `clip` 裁掉。Slint 没有 z-index，**声明顺序即层级**——
+//    所以它们声明在卡片 `Rectangle` 之后。标题栏留 72px 右内边距给它们让位。
+// 4. **数据只进不出**：便签内容由 Rust 单向喂进来，本文件只把用户动作通过 callback
+//    报出去。例外：正文用 `<=>` 双向绑定——单向绑定会被 TextInput 的内部 set 打断。
+// 5. **拖动用内置能力**：标题栏 `WindowMoveArea`、边缘 `resize-border-width`。
+// 6. **右键菜单自绘**：`PopupWindow` 会被 clamp 在父窗口内、贴边裁条目，所以用自绘
+//    overlay + 手动 clamp。触发靠"垫在最底层的 TouchArea"；正文/待办里的 `Flickable`
+//    用 `interactive: true` + `mouse-drag-pan-enabled: false` —— **这样滚轮能滚
+//    （P0-1/P0-2 的修复），但左键按压不会被 Flickable 扣住 100ms、也不会被它抓走**，
+//    于是左键照常到输入框、右键一路穿到底层（`TextInput` 明确忽略右键）。
+// 7. **不做 hover 假象**：标题是纯 Text，没有 hover 底色也没有点击行为。
+//
+// 三条 Slint 硬约束，改代码时最容易踩：
+//   * **布局的直接子元素不许写 `width`/`height`**——要用 `preferred-width` /
+//     `preferred-height` + `horizontal-stretch` / `vertical-stretch`。
+//   * **length 不能直接互除**。要无单位数值必须显式 `/ 1px`。
+//   * **`Rectangle` 上不能旋转**（只有 `Text`/`Image` 有 `transform-rotation`），
+//     所以图钉置顶态靠"预先算好的 45° 旋转 path 命令"，不用 transform。
+//
+// 图标描边宽度的换算（容易搞错，记在这里）：
+//   SVG 图标是 `viewBox="0 0 24 24"` + 固定 strokeWidth。Slint 的 `Path` 会把
+//   viewbox 缩放到元素尺寸，但 **`stroke-width` 不跟着缩放**（见 femtovg
+//   `itemrenderer.rs`：`set_line_width(path.stroke_width() * scale_factor)`，
+//   只有窗口 DPI 因子，没有 viewbox 因子）。所以要还原旧版视觉粗细，必须显式折算：
+//   `stroke-width = svgStrokeWidth * (图标尺寸 / 24)`，即 `em * 系数`。
+// ================================================================
+
+import { Themes, Metrics, Palette } from "theme.slint";
+import { SettingsWindow } from "settings.slint";
+import { TrayIcon } from "tray.slint";
+
+// 单入口约束（build.rs 只编译 note.slint）：其余组件在这里再导出，
+// `slint::include_modules!()` 之后才能同时拿到 NoteWindow / SettingsWindow / TrayIcon。
+export { SettingsWindow } from "settings.slint";
+export { TrayIcon } from "tray.slint";
+
+/// 待办行。对应 `store::TodoItem`，但**不带 id**：
+/// 行是纯展示，id 由 Rust 按索引映射，UI 不持有业务主键。
+export struct TodoRow {
+    text: string,
+    done: bool,
+}
+
+/// 右键菜单形态。契约 02 §2 第 6 条：规则只有一条——命中输入框给编辑菜单，
+/// 否则只给「新建便签」。
+///
+/// 刻意**不 export**：Rust 侧从不读写 `menu-kind`（菜单开关全在 UI 里闭环），
+/// 少导出一个类型就少一处 ABI 面。
+enum MenuKind {
+    closed,
+    /// 命中输入框：剪切 / 复制 / 粘贴 / 全选 / ─── / 新建便签
+    editing,
+    /// 其它位置：仅新建便签
+    creating,
+}
+
+// ================================================================ 菜单项
+// 旧版 ContextMenu.tsx：`px-2 py-[5px]` + `rounded-md` + `text-[0.75em]` +
+// 右侧快捷键 `text-[0.8125em] tabular-nums` + hover 底色 `icon/(alpha×0.09)`。
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <string> shortcut;
+    in property <bool> enabled: true;
+    in property <int> color-index: 0;
+    in property <bool> dark-mode: false;
+    in property <float> card-alpha: 0.97;
+    in property <length> font-px: 16px;
+    callback chosen;
+
+    property <Palette> pal: Themes.get(self.color-index, self.dark-mode);
+    property <float> alpha: max(Metrics.min-opacity, min(1.0, self.card-alpha));
+
+    // 在 VerticalLayout 里，高度只能通过 preferred-height 表达。
+    // 旧版 `py-[5px]` + `text-[0.75em]`：上下各 5px + 行高。
+    preferred-height: self.font-px * 0.75 + 10px;
+    border-radius: 6px;
+    background: row-touch.has-hover && self.enabled
+        ? self.pal.icon.transparentize(1.0 - self.alpha * 0.09)
+        : transparent;
+
+    Text {
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.label;
+        color: root.enabled
+            ? root.pal.text
+            : root.pal.icon.transparentize(1.0 - 0.4);
+        font-size: root.font-px * 0.75;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // 快捷键提示：旧版是右侧装饰，弱化色。
+    Text {
+        visible: root.shortcut != "" && root.enabled;
+        x: 10px;
+        y: 0;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.shortcut;
+        color: root.pal.icon.transparentize(1.0 - 0.4);
+        font-size: root.font-px * 0.8125;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    row-touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.chosen(); }
+        mouse-cursor: pointer;
+    }
+}
+
+// ================================================================ 滚动条
+//
+// `Flickable` 在 Slint 里**不画滚动条**，所以旧版 `::-webkit-scrollbar` 那套
+// 只能自己复刻：一段圆角 Rectangle 叠在 Flickable 之上（Slint 无 z-index，
+// 后声明即在上层）。
+//
+// 逐项对旧版 CSS：
+//   * `::-webkit-scrollbar { width: 6px }`  → 宽 6px，右对齐
+//   * `thumb { background: rgb(icon / 0.22); border-radius: 999px }`
+//   * `thumb:hover { background: rgb(icon / 0.38) }` → 只在 **thumb 自己** 上 hover
+//     （这正是 CSS `::-webkit-scrollbar-thumb:hover` 的语义，不是整条轨道）
+//   * `track { background: transparent }` → 轨道不画
+//
+// 几何：thumb 高 = 视口高² / 内容高（浏览器同款比例），夹在 [min-thumb, 视口高]；
+// 位移按 `已滚动 / 可滚动` 线性映射到 `视口高 - thumb 高`。
+// 内容没超出时整个组件不渲染（旧版 scrollbar 也不出现）。
+component ScrollThumb inherits Rectangle {
+    /// Flickable 的视口高（= 它自己的 height）
+    in property <length> viewport-h: 0px;
+    /// Flickable 的内容高
+    in property <length> content-h: 0px;
+    /// 已滚动距离（正数 = 往下滚了多少），调用方传 `-flickable.content-y`
+    in property <length> content-offset: 0px;
+    /// 滚动条宽度，旧版 6px
+    in property <length> bar-w: 6px;
+    /// thumb 最小长度。**必须由调用方传旧版实测值 16px**（见
+    /// `NoteWindow.scrollbar-min-thumb` 的注释），这里的 16px 只是同值默认。
+    in property <length> min-thumb: 16px;
+    /// thumb 常态色（icon / 0.22）
+    in property <color> base-color: transparent;
+    /// thumb hover 色（icon / 0.38）
+    in property <color> hover-color: transparent;
+    /// 用户拖动 thumb 时的目标偏移（**已滚动距离**，正数往下）。
+    /// 调用方接这个 callback 去写 `flickable.content-y = -offset`——
+    /// 不在这里直接读 `content-offset` 的绑定，避免语义绕回来。
+    callback dragged(offset: length);
+
+    visible: self.content-h > self.viewport-h && self.viewport-h > 0px;
+    x: 0;
+    y: 0;
+    width: self.bar-w;
+    height: self.viewport-h;
+    background: transparent;
+
+    // 全部先换算成无单位浮点：Slint 里 length 不能相乘，互除也必须显式 `/ 1px`。
+    property <float> vp-px: self.viewport-h / 1px;
+    property <float> ct-px: self.content-h / 1px;
+    property <float> off-px: self.content-offset / 1px;
+    property <float> thumb-px:
+        clamp(self.vp-px * self.vp-px / max(1.0, self.ct-px), self.min-thumb / 1px, self.vp-px);
+    property <float> travel-px: max(0.0, self.vp-px - self.thumb-px);
+    property <float> scroll-px: max(0.0, self.ct-px - self.vp-px);
+    property <float> progress:
+        self.scroll-px > 0.0 ? clamp(self.off-px, 0.0, self.scroll-px) / self.scroll-px : 0.0;
+
+    // 拖动状态：按下瞬间的「鼠标 y」与「已滚动距离」，之后按位移增量换算，
+    // **不累加 delta**（跟分割线拖动同一套哲学，鼠标跳帧也不漂移）。
+    property <float> press-mouse-px: 0.0;
+    property <float> press-offset-px: 0.0;
+
+    thumb := Rectangle {
+        x: 0;
+        y: root.progress * root.travel-px * 1px;
+        width: parent.width;
+        height: root.thumb-px * 1px;
+        // 旧版 `border-radius: 999px`（完全胶囊）；6px 宽时等价于 3px
+        border-radius: root.bar-w / 2;
+        background: thumb-touch.has-hover || thumb-touch.pressed
+            ? root.hover-color
+            : root.base-color;
+
+        // hover / 拖动都只认 thumb 自身（对应 `::-webkit-scrollbar-thumb:hover`）。
+        // 顺带吃掉这块 6px 上的左键，免得在滚动条上一点就把正文焦点抢走。
+        thumb-touch := TouchArea {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left
+                    && event.kind == PointerEventKind.down) {
+                    root.press-mouse-px = self.mouse-y / 1px;
+                    root.press-offset-px = root.off-px;
+                }
+            }
+
+            moved => {
+                if (thumb-touch.pressed && root.travel-px > 0.0 && root.scroll-px > 0.0) {
+                    // 鼠标位移 → thumb 位移 → 内容位移（比例 = 可滚动 / 可拖行程）
+                    let dy = (thumb-touch.mouse-y / 1px) - root.press-mouse-px;
+                    let next = root.press-offset-px + dy * root.scroll-px / root.travel-px;
+                    root.dragged(clamp(next, 0.0, root.scroll-px) * 1px);
+                }
+            }
+        }
+    }
+}
+
+// ================================================================ 便签窗口
+export component NoteWindow inherits Window {
+    // ------------------------------------------------------------ 数据（in）
+    //
+    // 便签标题。**刻意不叫 `title`**：`Window.title` 已占用该名字，
+    // 而窗口标题本身要跟便签标题一致（`--dump` 的 `windows[].title` 要用）。
+    in property <string> note-title: "便签";
+    title: self.note-title;
+
+    /// 正文。必须是 in-out + 双向绑定：见文件头的第 4 条原则。
+    in-out property <string> body-text: "";
+    in property <[TodoRow]> todos;
+    /// 已完成条数。**由 Rust 算好传进来**，不在 Slint 里遍历统计：
+    /// Slint 的函数不支持 `for` 语句，递归又会被判成 binding loop。
+    in property <int> done-count: 0;
+
+    /// 配色 0–5：cream / mint / rose / sky / sand / graphite
+    in property <int> color-index: 0;
+    in property <bool> dark-mode: false;
+    /// 字号档 0–2（小 / 中 / 大）—— 等价旧版的 `--note-font-size` = 14/16/18px
+    in property <int> font-tier: 1;
+    /// 卡片表面透明度，0.35–1
+    in property <float> card-opacity: Metrics.default-opacity;
+
+    /// 置顶：只影响图钉外观；真正的层级由 Rust 侧 `win::layer::set_user_pinned` 管
+    in property <bool> pinned: false;
+    /// 折叠成条：窗口高度已由 Rust 压到 40，这里只负责不画正文
+    in property <bool> collapsed: false;
+    /// 待办区占比。`0` = 没拖过 = 按内容自适应。
+    in-out property <float> split-ratio: 0.0;
+    /// 设置面板开着时的齿轮按下观感。**由 Rust 按"窗口是否存在"设**，UI 不许猜。
+    in property <bool> settings-open: false;
+
+    // ------------------------------------------------------------ 回调（out）
+    callback on-body-changed(text: string);
+    callback on-toggle-pin;
+    callback on-toggle-collapse;
+    callback on-open-settings;
+
+    callback on-add-todo(text: string);
+    callback on-toggle-todo(index: int);
+    callback on-edit-todo(index: int, text: string);
+    callback on-delete-todo(index: int);
+    callback on-clear-done-todos;
+
+    /// 拖动中实时上报（UI 已自行更新 `split-ratio`，这里只做通知）
+    callback on-split-changed(ratio: float);
+    /// 松手 / 方向键结束后上报一次（Rust 据此落盘）
+    callback on-split-committed(ratio: float);
+    /// 双击分割线：复位成自适应（比例 0）
+    callback on-split-reset;
+
+    /// 右键菜单的剪贴板动作：`cut` / `copy` / `paste` / `select-all`。
+    /// **由 Rust 侧模拟对应快捷键**（Ctrl+X/C/V/A → 当前焦点窗口）。
+    callback on-clipboard(action: string);
+    /// 右键菜单的「新建便签」
+    callback on-new-note;
+    /// 字号档被改了（需要落盘）。缩略提示由本组件自己弹。
+    callback on-font-size-changed(tier: int);
+
+    // ------------------------------------------------------------ 窗口几何
+    no-frame: true;
+    // 内置边缘拉伸（spike 实测可用），替代自己写 WM_NCHITTEST。
+    resize-border-width: 8px;
+
+    preferred-width: 320px;
+    min-width: 240px;
+    // 展开最小 260 / 折叠最小恰为标题栏高度。
+    // **不写死 height**：写死会让垂直拉伸"看起来没反应"（spike 实测）。
+    min-height: root.collapsed ? Metrics.bar-height : 260px;
+    // ---- 折叠态**锁死**高度（用户实测 Bug 1）
+    //
+    // 之前只给了 `min-height`，于是折叠条（40px）还能从上下边缘往上拉高：
+    // 正文/待办被 `if !root.collapsed` 整块跳过，拉高之后里面全是空白，
+    // 等于"又拉开了却没有内容"。
+    //
+    // 修复：折叠时把 `max-height` 也钉成 `Metrics.bar-height`（min == max），
+    // **只锁高度、不锁宽度**——用户明确说"左右能拉倒是能理解"。
+    //
+    // 为什么这真的能锁住窗口（1.19.0 源码实证，不是猜的）：
+    //   `i-slint-core/window.rs:431 layout_constraints()` 取根元素的
+    //   `layout_info()`，`i-slint-core/layout.rs:84 min_max_size_for_layout_constraints()`
+    //   把 `min-height` / `max-height` 折算成 `LayoutConstraints`，再经
+    //   `i-slint-backend-winit/winitwindowadapter.rs:2262 update_window_properties()`
+    //   → `winit::Window::set_min_inner_size/set_max_inner_size()`，最终由 winit 在
+    //   `WM_GETMINMAXINFO` 里写 `ptMinTrackSize` / `ptMaxTrackSize`
+    //   （`winit-0.30.13/src/platform_impl/windows/event_loop.rs:2190`）。
+    //   高度 min == max ⇒ 系统自己就拒绝把高度拖离 40 逻辑 px。
+    //   而 `window_is_resizable()`（winitwindowadapter.rs:332）判据是
+    //   `min_width < max_width || min_height < max_height`，宽度区间仍敞开 ⇒ 宽照拉。
+    //   ⚠️ 千万别把宽度也写成 min == max：那会让 `set_resizable(false)`，左右一起锁死。
+    max-height: root.collapsed ? Metrics.bar-height : root.max-h-unbounded;
+
+    /// 展开态的 `max-height` 哨兵值。
+    ///
+    /// Slint **没有 `inf` 字面量**，`max-height` 也无法"只在折叠时存在"
+    /// （Slint 只支持 `if` 控制元素，不支持条件属性），所以展开态给一个远大于
+    /// 任何显示器的哨兵。取 `16777215px` 是因为这正是 Slint 自己给窗口尺寸的
+    /// 上限（`i-slint-core/layout.rs:108 window_size_max = 16_777_215.`），
+    /// 等于语义上的"不限"。
+    property <length> max-h-unbounded: 16777215px;
+    // 圆角外必须真透明：Slint 在 Windows 上无条件 with_transparent。
+    background: transparent;
+
+    // ------------------------------------------------------------ 派生外观
+    property <Palette> pal: Themes.get(self.color-index, self.dark-mode);
+    /// 便签字号 = 旧版的 `1em` / `--note-font-size`
+    property <length> font-px: Metrics.font-px(self.font-tier);
+    property <float> alpha: max(Metrics.min-opacity, min(1.0, self.card-opacity));
+
+    // ---- 字号（03-visual-spec §1 的 em 表，逐条照搬）
+    /// 标题 / 「待办」标签 / 计数 / 「已保存」/「清除已完成」 = 0.625em
+    property <length> fs-label: self.font-px * 0.625;
+    /// 正文 = 0.84375em（**必须比待办文字大**，这个层级关系要保住）
+    property <length> fs-body: self.font-px * 0.84375;
+    /// 待办文字 / 添加待办输入 = 0.78125em
+    property <length> fs-todo: self.font-px * 0.78125;
+    /// 「＋」号 = 0.75em
+    property <length> fs-plus: self.font-px * 0.75;
+    /// 字号 toast = 0.6875em
+    property <length> fs-toast: self.font-px * 0.6875;
+
+    // ---- 图标尺寸（§2）
+    /// 折叠箭头 = 0.875em
+    property <length> icon-chevron: self.font-px * 0.875;
+    /// 图钉 / 齿轮 / checkbox 方框 = 0.9375em
+    property <length> icon-btn: self.font-px * 0.9375;
+    /// checkbox 勾 = 0.5625em
+    property <length> icon-check: self.font-px * 0.5625;
+    /// 删除按钮 = 0.75em
+    property <length> icon-del: self.font-px * 0.75;
+
+    // ---- 图标描边（见文件头「图标描边宽度的换算」）
+    /// 2 / 24 × 0.875
+    property <length> sw-chevron: self.font-px * 0.0729167;
+    /// 1.7 / 24 × 0.9375
+    property <length> sw-btn: self.font-px * 0.0664063;
+    /// 3 / 24 × 0.5625
+    property <length> sw-check: self.font-px * 0.0703125;
+    /// 1.8 / 24 × 0.75
+    property <length> sw-del: self.font-px * 0.05625;
+
+    // ---- 按钮盒子（padding 决定尺寸，与旧版 p-2 / p-[7px] 对应）
+    /// 折叠箭头按钮：p-2 → 图标 + 16px
+    property <length> chevron-box: self.icon-chevron + 16px;
+    /// 图钉 / 齿轮按钮：p-[7px] → 图标 + 14px
+    property <length> float-box: self.icon-btn + 14px;
+    /// 浮动按钮组总宽：两个按钮 + gap-0.5(2px)
+    property <length> float-group-w: self.float-box * 2 + 2px;
+
+    // ---- 颜色 / 透明度阶梯（§8，全部乘 card-alpha）
+    // transparentize(f) 的 f 是"减掉多少 alpha"，所以传 1 - 目标 alpha
+    property <color> card-bg: self.pal.surface.transparentize(1.0 - self.alpha);
+    /// 卡片描边：`border / (alpha × 0.16)`。
+    ///
+    /// **这是卡片边界的唯一表达**（用户实测 Bug 3 之后定下的）。历史上这里还有一层
+    /// `edge-hint`：`alpha < 0.6` 时无条件叠一圈 **固定 30% 不透明**的内描边。
+    /// 那一圈**不跟随 card-alpha**，于是把透明度拉到 40% 时便签本体已经快透明了，
+    /// 它却还是 30% 实色 —— 深色模式下 `border` 是浅金 `174 148 104`、底色是
+    /// `42 38 34`，亮度差 ~4.6 倍，于是整张便签最外圈亮得像根霓虹灯管。
+    /// 用户的诉求恰恰是"边框跟着透明度一起降"，所以那层**加亮**的内描边与诉求相反，
+    /// 已整体删除（连 `edge-hint` / `need-edge-hint` 两个属性一起），
+    /// 边界只由这条按 alpha 缩放的颜色表达 —— 天然跟随、低透明度下也不刺眼。
+    property <color> card-border: self.pal.border.transparentize(1.0 - self.alpha * Metrics.card-edge-alpha);
+    property <color> divider: self.pal.border.transparentize(1.0 - self.alpha * Metrics.divider-alpha);
+
+    /// 标题 / 标签：icon / 0.45
+    property <color> title-color: self.pal.icon.transparentize(1.0 - 0.45);
+    /// 已保存 / 淡文字：icon / 0.40
+    property <color> faint-color: self.pal.icon.transparentize(1.0 - 0.4);
+    /// 图标按钮默认：icon / 0.55
+    property <color> icon-button: self.pal.icon.transparentize(1.0 - 0.55);
+    /// 图标按钮 hover / 图钉置顶态：icon / 0.82
+    property <color> icon-strong: self.pal.icon.transparentize(1.0 - 0.82);
+    /// 设置按钮展开：icon / 0.85
+    property <color> icon-active: self.pal.icon.transparentize(1.0 - 0.85);
+    /// hover 底色：icon / (alpha × 0.09)
+    property <color> hover-wash: self.pal.icon.transparentize(1.0 - self.alpha * 0.09);
+    /// 弱底（输入栏）：icon / (alpha × 0.05)
+    property <color> subtle-bg: self.pal.icon.transparentize(1.0 - self.alpha * 0.05);
+    /// 输入栏 focus：icon / (alpha × 0.08)
+    property <color> subtle-bg-focus: self.pal.icon.transparentize(1.0 - self.alpha * 0.08);
+    /// checkbox 边框：border / (alpha × 0.28)
+    property <color> checkbox-border: self.pal.border.transparentize(1.0 - self.alpha * 0.28);
+    /// 分割线 hover：accent / 0.75，外圈 accent / 0.28
+    property <color> split-active: self.pal.accent.transparentize(1.0 - 0.75);
+    property <color> split-ring: self.pal.accent.transparentize(1.0 - 0.28);
+    /// 完成态文字：muted / 0.62
+    property <color> muted-soft: self.pal.muted.transparentize(1.0 - 0.62);
+    /// placeholder：muted / 0.5
+    property <color> placeholder-color: self.pal.muted.transparentize(1.0 - 0.5);
+
+    // ---- 滚动条（旧版 styles.css 的 ::-webkit-scrollbar）
+    //
+    // 旧版是浏览器原生滚动条：`width: 6px`、thumb `icon / 0.22`、hover `icon / 0.38`、
+    // `border-radius: 999px`（这里取 3px = 6px 宽的一半，等价）、track 透明。
+    // Slint 的 `Flickable` **不画滚动条**，必须自己叠一个 Rectangle。
+    //
+    // ⚠️ 这里的 0.22 / 0.38 **不乘 card-alpha**——这是 §8「透明度阶梯全部乘
+    // card-alpha」的**唯一例外**，因为旧版 CSS 原文写的是死的
+    // `rgb(var(--note-icon) / 0.22)`，而 --note-alpha 只作用于 surface / border。
+    // 200% DPI 实测旧版 thumb 是 #A3C1B2(163,193,178)；若误乘 alpha（0.9）得到
+    // (169,196,182)，肉眼差一档。已按实测锁死不乘。
+    /// 滚动条宽度（逻辑 px，旧版 `::-webkit-scrollbar { width: 6px }`）
+    property <length> scrollbar-w: 6px;
+    /// 滚动条 thumb 最短长度。
+    ///
+    /// **不是猜的**：旧版 8 条待办、60 条待办两种内容量下，200% DPI 实测 thumb
+    /// 都是 32 物理像素 = **16 逻辑 px**（都触了这个下限），说明 WebKit 在这台
+    /// 机器上的最小 thumb 就是 16 逻辑 px。取 20px 会让新版明显比旧版粗一截。
+    property <length> scrollbar-min-thumb: 16px;
+    /// thumb 常态：icon / 0.22（固定 alpha，不乘 card-alpha，见上）
+    property <color> scrollbar-thumb: self.pal.icon.transparentize(1.0 - 0.22);
+    /// thumb hover：icon / 0.38
+    property <color> scrollbar-thumb-hover: self.pal.icon.transparentize(1.0 - 0.38);
+
+    // ------------------------------------------------------------ 分区几何
+    /// 卡片描边宽度。
+    ///
+    /// **这里有个必须显式补偿的差异**（P1-1 实测）：
+    /// CSS 的 `border-box` 会把 1px 边框压进盒内、内容从**内沿**起算；
+    /// Slint 的 `Rectangle.border-width` 只负责**画**，子元素 `x: 0` 仍然贴
+    /// **外沿**（边框覆盖在子元素上方）。于是整张便签的所有内容都会比旧版
+    /// 左/上各偏 1 逻辑像素（= 200% DPI 下的 2 物理像素）。
+    /// 所以卡片里所有直接子容器都要按 `card-inset` 内缩。
+    property <length> card-inset: 1px;
+    /// 标题栏以下的可用高度。**固定 40px 右内边距给浮动按钮组让位**
+    ///（旧版 `pr-[4.5rem]` = 72px）。
+    property <length> bar-pad-right: 72px;
+    /// 「已保存」占位宽度（旧版用 `opacity-0`，隐藏时也占位）。
+    property <length> saved-w: self.fs-label * 3 + 2px;
+    /// 「待办」标签宽度（2 个汉字 + 字距）。给计数留位用。
+    /// 汉字宽 = 1em，再加 `tracking-[0.14em]`；旧版实测标签占 21 逻辑 px。
+    /// 这里留出 2px 余量，否则 Slint 的 `elide` 会把它压成「…」。
+    property <length> todo-label-w: self.fs-label * 2.3;
+    /// 标题栏里浮动按钮的垂直偏移。
+    ///
+    /// 旧版浮动组是 `absolute top-0 h-10 items-center`：按钮盒子
+    /// （图标 0.9375em + 2×7px padding ≈ 29px）在 40px 标题栏里居中，
+    /// 图钉字形落点实测与 Slint 的 `(bar-height - box) / 2` 一致，无需额外补偿。
+    property <length> float-nudge-y: 0px;
+
+    /// 标题栏以下的可用高度。
+    ///
+    /// **必须扣掉左右各一条 `card-inset`**：旧版 CSS 是 `border-box`，
+    /// 卡片的 1px 边框占在盒**内**，所以内容可用高度 = 窗口高 - 2×1px - 标题栏。
+    /// 不扣这两像素，`avail-h` 就比旧版多 2px，分割线两边的高度会整体偏 1px 左右
+    /// （P1-1 的 y 方向偏差就来自这里，见 `card-inset` 的注释）。
+    property <length> body-h:
+        max(0px, self.height - self.card-inset * 2 - Metrics.bar-height);
+    /// 扣掉分割线、真正分给两块的净高度
+    property <length> avail-h: max(0px, self.body-h - Metrics.splitter-height);
+    /// `avail-h` 的无单位数值。Slint 里 length 不能直接互除，必须显式 `/ 1px`。
+    property <float> avail-px: self.avail-h / 1px;
+
+    /// 待办标题行高度：`text-[0.625em]` 行高 + `pb-1`(4px)
+    property <length> todo-head-h: self.fs-label * 1.5 + 4px;
+    /// 待办标题行里**真正放字的那条行盒**高度 = `todo-head-h` 减掉 `pb-1`。
+    ///
+    /// 旧版 header 是 `flex items-center px-3.5 pb-1`：`items-center` 让文字在
+    /// **行盒**（15px）里居中，4px 的 `pb-1` 是行盒**下面**的留白，不参与居中。
+    /// 之前把这段留白也算进居中范围（`vertical-alignment: center` 撑满 19px），
+    /// 于是标签整体比旧版低 `4px / 2 = 2` 逻辑像素（200% DPI 实测 4 物理像素）。
+    property <length> todo-head-line-h: max(0px, self.todo-head-h - 4px);
+    /// 单条待办行高度：`py-[3px]` × 2 + 行高（浏览器默认 leading 1.5）
+    property <length> row-h: self.fs-todo * 1.5 + 6px;
+    /// 添加待办输入栏高度：`py-1`(4px)×2 + 行高
+    property <length> add-bar-h: self.fs-todo * 1.5 + 8px;
+    /// 添加待办整块（form `pt-1 pb-2` + 输入栏）
+    property <length> add-form-h: self.add-bar-h + 12px;
+    /// 待办区「按内容撑开」时的自然高度：`pt-1.5`(6px) + 标题行 + 行数 + 输入块
+    property <length> todo-natural-h:
+        6px + self.todo-head-h + self.todos.length * self.row-h + self.add-form-h;
+
+    /// 待办区高度。
+    ///
+    /// * `split-ratio <= 0`（哨兵）= 没拖过 → 按内容撑开、最多 **44%**；
+    /// * 否则按比例，用**像素下限**兜底（正文 ≥72 / 待办 ≥88）；
+    /// * 净高连两个下限都放不下时对半分，绝不让某一块变 0。
+    ///
+    /// ⚠️ 自适应的 44% 基准是 **`body-h`**，不是 `avail-h`（P1-3 实测）。
+    /// 旧版是 `max-h-[44%]`，百分比取的是**包含块**高度，而 section 的包含块
+    /// 是正文容器（`flex flex-1 flex-col`，**不分摊分割线那 9px**）；
+    /// 分割线是它内部的一个兄弟节点，不从包含块里扣。
+    /// 用 `avail-h` 当基准会让待办区矮 `9 × 0.44 ≈ 4` 逻辑像素
+    /// （200% DPI 下实测分割线 y=324 vs 旧版 316，差 8 物理像素）。
+    property <length> todo-h:
+        self.avail-h <= 0px ? 0px
+        : self.split-ratio <= 0.0
+            ? min(self.todo-natural-h, self.body-h * 0.44)
+            : (self.avail-h < Metrics.min-text + Metrics.min-todo
+                ? self.avail-h * 0.5
+                : max(Metrics.min-todo,
+                      min(self.avail-h * self.split-ratio, self.avail-h - Metrics.min-text)));
+    property <length> text-h: max(0px, self.avail-h - self.todo-h);
+    /// 待办列表（Flickable）在**窗口坐标**里的顶部。
+    ///
+    /// 组成：卡片内缩 + 标题栏 + 正文高 + 分割线 + 待办区 `pt-1.5`(6px) + 标题行。
+    /// 之前漏了 `pt-1.5` 的 6px 和卡片内缩，菜单落点会比实际光标低 4px。
+    property <length> todo-list-top:
+        self.card-inset + Metrics.bar-height + self.text-h + Metrics.splitter-height
+        + 6px + self.todo-head-h;
+
+    // ------------------------------------------------------------ 交互态
+    /// 分割线是否处于"被抓住"的观感（hover 或拖动中）
+    property <bool> split-hover: false;
+    /// 按下分割线时，光标在该 9px 热区内的偏移（0..9）。
+    ///
+    /// 拖动靠它算**绝对位置**：`text-h + mouse-y` 恒等于光标在正文容器里的
+    /// 真实 y，再减掉抓取偏移就得到"分割线该在哪"。全程不做 delta 累加，
+    /// 鼠标跳帧也不会漂移（旧版 split.ts 的结论）。
+    property <length> grab-offset: 0px;
+
+    in-out property <MenuKind> menu-kind: MenuKind.closed;
+    in-out property <Point> menu-pos: { x: 0px, y: 0px };
+    property <bool> menu-open: self.menu-kind != MenuKind.closed;
+
+    /// 当前正文输入框里是否真的选中了文字。用来决定「剪切 / 复制」是否可点。
+    ///
+    /// 旧版在打开菜单时读一次 DOM 选区（`contextSelection`）。Slint 的 `TextInput`
+    /// 暴露 `cursor-position-byte-offset`（光标点）与 `anchor-position-byte-offset`
+    /// （选区起点），**两者不相等就等于有选区**——光标永远等于 anchor，
+    /// 拖选 / Shift+选之后 anchor 停在起点、cursor 跑到终点。
+    ///
+    /// 这个属性由 `body-input` 自己 `changed` 上报，而不是这里直接引用它：
+    /// `body-input` 在 `if !root.collapsed` 分支里，属性绑定在外层取不到那个 id
+    /// （Slint 编译期报 `Cannot access id`）。上报式写法还顺带省掉一层依赖追踪。
+    in-out property <bool> has-selection: false;
+
+    /// 菜单宽度：旧版 `min-w-[9.75em]`
+    property <length> menu-w: max(self.font-px * 9.75, 132px);
+    /// 菜单项高度（MenuRow 里同一公式）
+    property <length> menu-row-h: self.font-px * 0.75 + 10px;
+
+    /// 菜单**内边距**。旧版 `.note-panel` 是 `p-1` = 上下左右各 4px。
+    ///
+    /// 之前底部少了 4px 的根因就在这：`menu-h` 按 `8px + 内容`（上下各 4px）算，
+    /// 但内容 `VerticalLayout` 又被放成 `y: 4px; height: parent.height - 8px`
+    /// ——两个都对，可中间的**分隔线容器**用了 `preferred-height: 9px`，
+    /// 而 `VerticalLayout` 里还有 5 个 `menu-row-h` 的项。真实内容高 =
+    /// `5 × row-h + 9`，但 `menu-h` 里写的是 `row-h × 5 + 9`（对），加 8px 后
+    /// 仍少了**最后一行的下边距**，于是底部边框被内容顶出去、看着"短了一点"。
+    ///
+    /// 现在统一用 `menu-pad` 常量，高度公式和内容定位共用同一个值，不会再对不上。
+    property <length> menu-pad: 4px;
+    /// 分隔线整块高度：`my-1`(4px)×2 + 1px
+    property <length> menu-sep-h: 9px;
+    /// 编辑菜单：上下内边距 + 4 项 + 分隔线 + 1 项
+    property <length> menu-h:
+        self.menu-kind == MenuKind.editing
+            ? self.menu-pad * 2 + self.menu-row-h * 5 + self.menu-sep-h
+            : self.menu-pad * 2 + self.menu-row-h;
+
+    // ------------------------------------------------------------ 字号提示
+    in-out property <bool> toast-visible: false;
+    property <string> toast-text: "字号：" + Metrics.font-label(self.font-tier);
+    property <length> toast-h: self.fs-toast * 1.2 + 8px;
+
+    toast-timer := Timer {
+        interval: 1s;
+        running: root.toast-visible;
+        triggered => { root.toast-visible = false; }
+    }
+
+    // 「已保存」提示（旧版 TopBar 的 justSaved，1.4s 后淡出）。
+    // Rust 侧没有这条回执通路，所以按"正文/待办改动即视为已保存"本地呈现；
+    // 折叠态不渲染（旧版同样让位）。
+    in-out property <bool> saved-visible: false;
+    saved-timer := Timer {
+        interval: 1400ms;
+        running: root.saved-visible;
+        triggered => { root.saved-visible = false; }
+    }
+
+    public function flash-saved() {
+        root.saved-visible = true;
+        saved-timer.restart();
+    }
+
+    // `font-tier` 变了就弹提示并通知落盘。`changed` 不会在初始化时触发。
+    changed font-tier => {
+        root.toast-visible = true;
+        toast-timer.restart();
+        root.on-font-size-changed(self.font-tier);
+    }
+
+    // 「待办」标签自身，用来取真实文字宽度（`preferred-width`），
+    // 避免写死宽度导致 elide 把两个字压成「…」。
+    todo-label := Text {
+        visible: false;
+        text: "待办";
+        font-size: root.fs-label;
+        font-weight: 600;
+        letter-spacing: root.font-px * 0.14;
+    }
+
+    // ============================================================ 键盘层
+    //
+    // 为什么把整张卡片包进一个 FocusScope：
+    // Slint 的按键派发是「先给有焦点的元素，被拒就**向上**交给父元素」。
+    // 把卡片包起来之后，用户在正文/待办里打字时焦点仍在那个 TextInput 上，
+    // 按 Esc 被 TextInput 拒掉 → 冒泡到这里 → 菜单关闭，**焦点一点没动**。
+    //
+    // `focus-on-click: false` + 关掉 tab 遍历：这层只做冒泡出口，不抢焦点。
+    key-root := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+
+        // Esc 关菜单。`KeyBinding` 可以放在 `if` 里（只在该状态下存在）。
+        if root.menu-open : KeyBinding {
+            keys: @keys(Escape);
+            activated => { root.menu-kind = MenuKind.closed; }
+        }
+
+    // ============================================================ 卡片
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        // 旧版 `rounded-[18px]`
+        border-radius: Metrics.radius;
+        background: root.card-bg;
+        border-width: 1px;
+        border-color: root.card-border;
+        clip: true;
+        // 旧版**没有**外阴影（03-visual-spec §4 明确写了不要自己加投影）。
+
+        // ⚠️ 这里曾经有一层「低透明度内描边」（`visible: root.need-edge-hint` +
+        // `border-color: root.edge-hint`，固定 `transparentize(0.7)` = 30% 不透明）。
+        // 它是用户实测 Bug 3 的**直接元凶**：便签本体已经按 card-alpha 降到 40% 时，
+        // 这圈内描边仍是死值 30%，深色模式下（`border` 浅金 174 148 104 vs 底色
+        // 42 38 34）反差尤其刺眼。整块已删除，边界只由上面卡片的 `border-color`
+        // （= `card-border`，alpha × 0.16）表达。
+        //
+        // 顺带删掉了 `edge-hint` / `need-edge-hint` 两个属性，以及 theme.slint 里
+        // 仅供它使用的 `Metrics.edge-hint-below` 的引用（常量本身保留，别的文件可能在用）。
+
+        // ======================================================== 标题栏
+        // 旧版 TopBar：`gap-1 pl-1 pr-[4.5rem]`，高度恒为 Metrics.bar-height。
+        //
+        // `x/y = card-inset`：CSS 的 border-box 让内容从**边框内沿**起算，
+        // 而 Slint 的 border 只是画上去、子元素 x:0 仍贴外沿。不补这 1px，
+        // 整张便签的文字会比旧版左/上各偏 1 逻辑像素（P1-1）。
+        Rectangle {
+            x: root.card-inset;
+            y: root.card-inset;
+            width: max(0px, parent.width - root.card-inset * 2);
+            height: Metrics.bar-height;
+            background: transparent;
+
+            // 整条标题栏可拖。按钮画在它上面，命中按钮时按钮先收点击，
+            // 不会被当成拖动（Slint 的派发顺序天然保证这点）。
+            WindowMoveArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+            }
+
+            // 旧版 TopBar 是 flex：`gap-1 pl-1 pr-[4.5rem]`。
+            // 这里用**绝对定位**而不是 HorizontalLayout：布局会把子元素在交叉轴上
+            // 拉伸到整行高度（勾选框会变成竖长条、hover 圆会变 40px 高），
+            // 而规格表给的全是确定的像素值，绝对定位才能逐像素对齐。
+            // 折叠箭头按钮：`p-2` 圆形，垂直居中
+            Rectangle {
+                x: 4px;
+                y: (Metrics.bar-height - root.chevron-box) / 2;
+                width: root.chevron-box;
+                height: root.chevron-box;
+                border-radius: 999px;
+                background: collapse-touch.has-hover ? root.hover-wash : transparent;
+
+                Path {
+                    x: (parent.width - root.icon-chevron) / 2;
+                    y: (parent.height - root.icon-chevron) / 2;
+                    width: root.icon-chevron;
+                    height: root.icon-chevron;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    stroke: collapse-touch.has-hover ? root.icon-strong : root.icon-button;
+                    stroke-width: root.sw-chevron;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                    fill: transparent;
+                    // 展开态 chevron-up；折叠态换一组命令串翻转，
+                    // 不用 transform（Rectangle/Path 都不支持旋转）。
+                    commands: root.collapsed
+                        ? "M 6 9.5 L 12 15.5 L 18 9.5"
+                        : "M 6 14.5 L 12 8.5 L 18 14.5";
+                }
+
+                collapse-touch := TouchArea {
+                    clicked => { root.on-toggle-collapse(); }
+                    mouse-cursor: pointer;
+                }
+            }
+
+            // 标题：纯展示 + 拖动，不可点不可编辑。
+            // `text-[0.625em] font-semibold uppercase tracking-[0.14em]`，颜色 icon/0.45。
+            // `gap-1`(4px) 接在箭头右侧；右边给「已保存」和 72px 浮动组让位留出空间。
+            Text {
+                x: 4px + root.chevron-box + 4px;
+                y: 0;
+                height: Metrics.bar-height;
+                width: max(0px, parent.width - 4px - root.chevron-box - 4px - root.bar-pad-right - root.saved-w);
+                text: root.note-title;
+                color: root.title-color;
+                font-size: root.fs-label;
+                font-weight: 600;
+                letter-spacing: root.font-px * 0.14;
+                vertical-alignment: center;
+                horizontal-alignment: left;
+                overflow: elide;
+            }
+
+            // 「已保存」：折叠态让位（旧版同样不渲染）。位置在 72px 让位区左侧，
+            // 宽度固定——旧版用的是 `opacity-0`，即使隐藏也占位，这里保持一致。
+            Text {
+                visible: !root.collapsed && root.saved-visible;
+                x: parent.width - root.bar-pad-right - root.saved-w;
+                y: 0;
+                width: root.saved-w;
+                height: Metrics.bar-height;
+                text: "已保存";
+                color: root.faint-color;
+                font-size: root.fs-label;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        // ======================================================== 正文 + 待办
+        // 折叠态整块不画也不吃事件（窗口高度已被 Rust 压到 40）。
+        if !root.collapsed : Rectangle {
+            x: root.card-inset;
+            y: root.card-inset + Metrics.bar-height;
+            width: max(0px, parent.width - root.card-inset * 2);
+            height: root.body-h;
+            background: transparent;
+
+            // ---------------------------------------------------- 垫底的右键热区
+            //
+            // 整个右键方案的支点，声明顺序很关键：
+            //   * 它**最先声明 = 最下层**，所以左键点输入框时上层 TextInput 先接住；
+            //   * 正文/待办里的 `Flickable` 都是 `interactive: true` +
+            //     `mouse-drag-pan-enabled: false`（见下方注释），**滚轮照常生效**，
+            //     但左键按压不会被它延迟 100ms、也不会被它抓走，直接穿透到底层；
+            //   * TextInput 明确忽略右键（text.rs 的 `_ => EventIgnored`），
+            //     于是右键一路落到这里；
+            //   * 空白处左键也落这里（无副作用），右键弹「仅新建」。
+            body-touch := TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                enabled: !root.menu-open;
+
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.right
+                        && event.kind == PointerEventKind.down) {
+                        // 命中输入框 ⇒ 编辑菜单。本区域里的输入框只有两处：
+                        // 正文 TextInput（texts-zone）与待办输入（todos-zone）；
+                        // 标题栏、分割线不在本 TouchArea 覆盖范围内，天然"不弹"。
+                        root.menu-kind = (self.mouse-y < root.text-h
+                            || self.mouse-y > root.text-h + Metrics.splitter-height)
+                            ? MenuKind.editing : MenuKind.creating;
+                        // 本 TouchArea 的坐标原点 = 卡片内缩 + 标题栏，
+                        // 换成窗口坐标要把这两项都加回去。
+                        root.menu-pos = root.clamp-menu({
+                            x: self.mouse-x + root.card-inset,
+                            y: self.mouse-y + root.card-inset + Metrics.bar-height,
+                        });
+                    }
+                }
+            }
+
+            // ---------------------------------------------------- 正文区
+            // 旧版 textarea：`px-4 pb-1 pt-0.5` + `text-[0.84375em]` + `leading-relaxed`(1.625)
+            Rectangle {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: root.text-h;
+                background: transparent;
+                clip: true;
+
+                body-flick := Flickable {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    // `interactive: true` 是滚轮能滚的前提（P0-1）。
+                    //
+                    // 但只开门还不够：默认 `interactive: true` 时 Flickable 会把
+                    // **左键按压扣住 100ms** 等用户拖动（源码 `handle_mouse_filter`
+                    // 的 `DelayForwarding(FORWARD_DELAY)`），并且只要内容比视口高，
+                    // 它就一直握着鼠标抓取——于是"点正文输入框要顿一下才进光标"、
+                    // "点一下立刻开始拖"。
+                    //
+                    // `mouse-drag-pan-enabled: false` 恰好只关掉"鼠标拖动平移"
+                    // （`accepts_pan_event` 里的 `self.interactive() && (... ||
+                    // mouse_drag_pan_enabled())` 只作用于 Pressed/Moved/Released），
+                    // **滚轮分支恒为 `true`，一行代码都不受影响**。
+                    // 实测组合：滚轮能滚到底、左键零延迟穿到 TextInput、
+                    // 右键照常穿到最底层 body-touch。
+                    interactive: true;
+                    mouse-drag-pan-enabled: false;
+                    content-height: max(self.height, body-input.preferred-height + 6px);
+
+                    body-input := TextInput {
+                        x: 16px;
+                        y: 2px;
+                        width: parent.width - 32px;
+                        height: max(parent.height - 6px, self.preferred-height);
+                        // 双向绑定：用户输入与 Rust 回写共用一条通路
+                        text <=> root.body-text;
+                        single-line: false;
+                        wrap: word-wrap;
+                        font-size: root.fs-body;
+                                                // CSS `leading-relaxed` = 行高 1.625 × 字号。
+                        // Slint 的 `line-height-factor` 是乘在**自然行高**上的，而自然行高
+                        // 并不是注释里常说的 1.2 × 字号 —— 图像实测反推是 **1.344 × 字号**
+                        // （760×1040 @200% DPI，13.5px 正文，factor=1.35 时测出 49 物理 px
+                        // 行距 = 24.5 逻辑 px，除以 factor 得自然行高 18.15 → /13.5 = 1.344）。
+                        // 要复刻旧版的 21.9 逻辑 px 行距：1.625 / 1.344 = 1.209。
+                        line-height-factor: 1.209;
+                        color: root.pal.text;
+                        selection-background-color: root.pal.accent.transparentize(0.55);
+                        selection-foreground-color: root.pal.on-accent;
+                        edited => {
+                            root.on-body-changed(self.text);
+                            root.flash-saved();
+                        }
+                        // 选区变化 → 上报给外层，供右键菜单判「剪切/复制」是否可用。
+                        // 只认正文这一处：待办行是 repeat 生成的，拿不到稳定 id；
+                        // 旧版 `readSelection()` 对单行 input 也只在行内有选区时非空。
+                        changed cursor-position-byte-offset => {
+                            root.has-selection = self.cursor-position-byte-offset
+                                != self.anchor-position-byte-offset;
+                        }
+                        changed anchor-position-byte-offset => {
+                            root.has-selection = self.cursor-position-byte-offset
+                                != self.anchor-position-byte-offset;
+                        }
+                    }
+                }
+
+                // 空正文占位（TextInput 没有 placeholder 属性）。
+                // 与正文一起放在 Flickable 里会跟着滚，但空正文时本来也没得滚；
+                // 放在外层则可以避免被 clip 到 Flickable 的滚动内容里。
+                Text {
+                    visible: root.body-text == "";
+                    x: 16px;
+                    y: 2px;
+                    width: parent.width - 32px;
+                    text: "写点什么…";
+                    color: root.placeholder-color;
+                    font-size: root.fs-body;
+                    line-height-factor: 1.209;
+                    overflow: elide;
+                }
+
+                // 正文滚动条。旧版 textarea 的 `::-webkit-scrollbar`（6px）——
+                // 位置：正文区右内沿（= 卡片内沿），所以贴 `parent.width - 6px`。
+                // 200% DPI 实测旧版 thumb 在 x466–477 物理 = 233–238.5 逻辑，
+                // 本组件在 480 宽窗口里正好落 233–239，差半个像素是抗锯齿边缘。
+                body-scroll := ScrollThumb {
+                    x: parent.width - self.width;
+                    viewport-h: body-flick.height;
+                    content-h: body-flick.content-height;
+                    // `content-y` 是内容原点偏移（往下滚为负），取反得到已滚动距离
+                    content-offset: -body-flick.content-y;
+                    bar-w: root.scrollbar-w;
+                    min-thumb: root.scrollbar-min-thumb;
+                    base-color: root.scrollbar-thumb;
+                    hover-color: root.scrollbar-thumb-hover;
+                    // 拖动 thumb 时直接反向写回 Flickable 的内容偏移。
+                    // `content-y` 是普通属性，赋值即解除绑定、成为用户态，正是想要的。
+                    dragged(o) => { body-flick.content-y = -o; }
+                }
+            }
+
+            // ---------------------------------------------------- 分割线（9px 热区）
+            //
+            // 视觉是"一条 1px 细线"，9px 是热区（旧版踩过"太细抓不住"）。
+            // hover 时线染强调色 + 外圈 1px 半透明环（CSS 的 box-shadow 0 0 0 1px）。
+            Rectangle {
+                x: 0;
+                y: root.text-h;
+                width: parent.width;
+                height: Metrics.splitter-height;
+                background: transparent;
+
+                // hover 外圈：3px 高的半透明强调色带（1px 线 + 上下各 1px）
+                Rectangle {
+                    visible: root.split-hover;
+                    x: 12px;
+                    y: (parent.height - 3px) / 2;
+                    width: parent.width - 24px;
+                    height: 3px;
+                    background: root.split-ring;
+                }
+
+                Rectangle {
+                    x: 12px;
+                    y: (parent.height - 1px) / 2;
+                    width: parent.width - 24px;
+                    height: 1px;
+                    background: root.split-hover ? root.split-active : root.divider;
+                }
+
+                // FocusScope 只为收 ↑↓：点一下就拿到焦点，点别处自动失去。
+                FocusScope {
+                    x: 0;
+                    y: 0;
+                    width: parent.width;
+                    height: parent.height;
+                    focus-on-click: true;
+
+                    split-touch := TouchArea {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        mouse-cursor: row-resize;
+
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.left) {
+                                if (event.kind == PointerEventKind.down) {
+                                    // 记下抓取偏移（光标在 9px 热区里的位置），
+                                    // 拖动全程用它换算绝对位置
+                                    root.grab-offset = split-touch.mouse-y;
+                                    root.split-hover = true;
+                                } else if (event.kind == PointerEventKind.up) {
+                                    root.split-hover = false;
+                                    // 松手才落盘（拖动过程只实时改显示）
+                                    root.on-split-committed(root.split-ratio);
+                                }
+                            }
+                        }
+
+                        moved => {
+                            if (split-touch.pressed && root.avail-px > 0.0) {
+                                // 分割线顶部该去的位置。`text-h + (mouse-y - 抓取偏移)`
+                                // 每帧自我校正、不累加误差：热区跟着 text-h 走，
+                                // 所以 mouse-y 恒等于"光标相对热区顶部的距离"。
+                                let splitter-y =
+                                    (root.text-h + (split-touch.mouse-y - root.grab-offset)) / 1px;
+                                root.split-ratio =
+                                    root.clamp-ratio(1.0 - splitter-y / root.avail-px);
+                                root.on-split-changed(root.split-ratio);
+                            }
+                        }
+
+                        double-clicked => {
+                            root.split-ratio = 0.0;
+                            root.on-split-reset();
+                        }
+                    }
+
+                    // ↑ 让分割线上移（待办变大），↓ 反之；按住 Shift 三倍速。
+                    KeyBinding {
+                        keys: @keys(UpArrow);
+                        activated => { root.nudge-split(0.02); }
+                    }
+                    KeyBinding {
+                        keys: @keys(Shift + UpArrow);
+                        activated => { root.nudge-split(0.06); }
+                    }
+                    KeyBinding {
+                        keys: @keys(DownArrow);
+                        activated => { root.nudge-split(-0.02); }
+                    }
+                    KeyBinding {
+                        keys: @keys(Shift + DownArrow);
+                        activated => { root.nudge-split(-0.06); }
+                    }
+                }
+            }
+
+            // ---------------------------------------------------- 待办区
+            // 旧版 section：`pt-1.5`；header `px-3.5 pb-1`；ul `px-1.5`；
+            // 行 `px-2 py-[3px] gap-2 rounded-md`；form `px-3 pt-1 pb-2`。
+            Rectangle {
+                x: 0;
+                y: root.text-h + Metrics.splitter-height;
+                width: parent.width;
+                height: root.todo-h;
+                background: transparent;
+                clip: true;
+
+                // 标题行：待办 + 完成计数 + 「清除已完成」，旧版 `justify-between`。
+                // 同样用绝对定位：HorizontalLayout 会把子元素在交叉轴上拉伸满高。
+                Rectangle {
+                    x: 0;
+                    y: 6px;
+                    width: parent.width;
+                    height: root.todo-head-h;
+                    background: transparent;
+
+                    // 「待办」标签：0.625em / 600 / tracking 0.14em / icon/0.45。
+                    // **宽度不能写死**：Slint 的 `elide` 在窄于 preferred-width 时会直接
+                    // 压成「…」，于是不同字体/字号下「待办」变成「待…」。这里用布局
+                    // 自带宽度（preferred-width 参与排布）+ 允许收缩，右侧接计数。
+                    //
+                    // 高度用 `todo-head-line-h` 而**不是** `parent.height`（P0-3）：
+                    // 旧版是 `items-center` + `pb-1`，文字只在 15px 行盒里居中，
+                    // 4px 的 `pb-1` 是行盒下方的留白。若撑满 19px 再居中，
+                    // 标签会整体下沉 2 逻辑像素（200% DPI 实测 4 物理像素）。
+                    Text {
+                        x: 14px;
+                        y: 0;
+                        height: root.todo-head-line-h;
+                        width: max(root.todo-label-w, self.preferred-width);
+                        text: "待办";
+                        color: root.title-color;
+                        font-size: root.fs-label;
+                        font-weight: 600;
+                        letter-spacing: root.font-px * 0.14;
+                        vertical-alignment: center;
+                        overflow: clip;
+                    }
+
+                    // 计数：0.625em 常规字重、`ml-1`(4px)、颜色 icon/0.4
+                    if root.todos.length > 0 : Text {
+                        x: 14px + max(root.todo-label-w, todo-label.preferred-width) + 4px;
+                        y: 0;
+                        height: root.todo-head-line-h;
+                        width: root.fs-label * 2.4;
+                        text: root.done-count + "/" + root.todos.length;
+                        color: root.faint-color;
+                        font-size: root.fs-label;
+                        vertical-alignment: center;
+                    }
+
+                    // 有已完成项才出现。「清除已完成」= 旧版 `text-[0.625em]`，
+                    // 颜色 icon/0.4，hover 变 danger（以旧版源码为准）。
+                    if root.done-count > 0 : Rectangle {
+                        x: parent.width - 14px - self.width;
+                        y: 0;
+                        width: root.fs-label * 5 + 10px;
+                        height: root.todo-head-line-h;
+                        border-radius: 4px;
+                        background: clear-touch.has-hover
+                            ? root.pal.danger.transparentize(0.9)
+                            : transparent;
+
+                        Text {
+                            x: 5px;
+                            y: 0;
+                            width: parent.width - 10px;
+                            height: parent.height;
+                            text: "清除已完成";
+                            color: clear-touch.has-hover ? root.pal.danger : root.faint-color;
+                            font-size: root.fs-label;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        clear-touch := TouchArea {
+                            clicked => { root.on-clear-done-todos(); }
+                            mouse-cursor: pointer;
+                        }
+                    }
+                }
+
+                // 列表：一行 = checkbox + 行内输入框 + 删除
+                // 列表容器：`ul px-1.5` + 滚动。
+                //
+                // 与正文同样用 `interactive: true` + `mouse-drag-pan-enabled: false`：
+                // 滚轮要能滚（P0-2，否则第 2 条以后的待办彻底看不见），
+                // 但左键不能被 Flickable 扣住 100ms，否则点 checkbox /
+                // 行内输入框都要顿一下。
+                todo-flick := Flickable {
+                    x: 0;
+                    y: root.todo-head-h + 6px;
+                    width: parent.width;
+                    height: max(0px, parent.height - root.todo-head-h - 6px - root.add-form-h);
+                    interactive: true;
+                    mouse-drag-pan-enabled: false;
+                    // 内容高度必须跟着 `todos` 数量走，且不小于视口，否则
+                    // 要么滚不到最后一条、要么把内容压在视口里滚不动。
+                    content-height: max(self.height, root.todos.length * root.row-h);
+
+                    VerticalLayout {
+                        x: 6px;
+                        y: 0;
+                        width: parent.width - 12px;
+                        height: max(parent.height, root.todos.length * root.row-h);
+                        spacing: 0px;
+
+                        // 每一行。整行包一层 TouchArea 只为了**拿 hover**：
+                        // 它是内容的父节点，所以它的 filter 先跑（has-hover 置 true），
+                        // 子元素（TextInput / checkbox）接住按压时 dispatch 中止、
+                        // 它的 input_event 不会被调用 ⇒ 不会抢走鼠标抓取，
+                        // 编辑与右键都不受影响。旧版 `group` + `group-hover` 的等价物。
+                        for row[i] in root.todos : Rectangle {
+                            // 行高**必须三件套锁死**（min == preferred == max）。
+                            //
+                            // 只写 `preferred-height` 是不够的：Slint 的 Layout 项默认
+                            // `vertical-stretch: 1`，当布局容器比内容总高更高时，多余空间
+                            // 会**按 stretch 分摊给每个子项**——于是待办区一旦按 44% 撑开
+                            // （比 3 行的自然高度大得多），3 条待办就被抻成三根大长条，
+                            // 行与行之间空出几十像素（用户实测 Bug：看起来像"拉伸布局"）。
+                            // 旧版是 `flex flex-col` + 每条固定 `py-[3px]`，容器再高也不拉伸。
+                            // 把 min/max 一起钉成 row-h，布局就再也没有可分配的空间。
+                            min-height: root.row-h;
+                            max-height: root.row-h;
+                            preferred-height: root.row-h;
+                            background: row-touch.has-hover ? root.hover-wash : transparent;
+                            border-radius: 6px;
+
+                            row-touch := TouchArea {
+                                x: 0;
+                                y: 0;
+                                width: parent.width;
+                                height: parent.height;
+
+                                // 右键：本行就是输入框，直接给编辑菜单。
+                                // （下层 body-touch 已被本 TouchArea 的鼠标抓取挡掉，
+                                //  所以菜单入口必须在这里补一份，否则待办区右键失效。）
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.right
+                                        && event.kind == PointerEventKind.down) {
+                                        root.menu-kind = MenuKind.editing;
+                                        root.menu-pos = root.clamp-menu({
+                                            x: self.mouse-x + 6px,
+                                            y: root.todo-list-top
+                                                + todo-flick.content-y
+                                                + i * root.row-h
+                                                + self.mouse-y,
+                                        });
+                                    }
+                                }
+                            }
+
+                            // 行内三件套一律**绝对定位**：旧版是 flex + items-center，
+                            // 而 Slint 的 HorizontalLayout 会把子元素在交叉轴
+                            // 撑满整行高度（勾选框会被拉成竖长条）。规格表给的都是
+                            // 确定像素，直接算坐标最忠实。
+                            //
+                            // checkbox：0.9375em 见方、圆角 5px、1px 边框，垂直居中
+                            Rectangle {
+                                x: 1px;
+                                y: (parent.height - root.icon-btn) / 2;
+                                width: root.icon-btn;
+                                height: root.icon-btn;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: row.done
+                                    ? transparent
+                                    : (check-touch.has-hover
+                                        ? root.pal.accent.transparentize(0.3)
+                                        : root.checkbox-border);
+                                background: row.done ? root.pal.accent : transparent;
+
+                                // 勾：0.5625em，居中
+                                Path {
+                                    visible: row.done;
+                                    x: (parent.width - root.icon-check) / 2;
+                                    y: (parent.height - root.icon-check) / 2;
+                                    width: root.icon-check;
+                                    height: root.icon-check;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    stroke: root.pal.on-accent;
+                                    stroke-width: root.sw-check;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                    fill: transparent;
+                                    commands: "M 5 12.5 L 9.5 17 L 19 7";
+                                }
+
+                                check-touch := TouchArea {
+                                    clicked => { root.on-toggle-todo(i); }
+                                    mouse-cursor: pointer;
+                                }
+                            }
+
+                            // 行内可编辑文字。`gap-2`(8px) 接在 checkbox 右侧；
+                            // 右侧留出删除按钮（图标 0.75em + p-0.5 4px）+ 8px。
+                            //
+                            // `text: row.text` 是**单向**绑定：用户一旦打字，
+                            // Slint 内部会 set 这个属性、绑定随之解除，UI 显示的是
+                            // 用户刚敲的内容（正是我们要的）；等 Rust 回写 `todos`
+                            // 数组，repeat 会带着新数据重建行，绑定重新生效。
+                            todo-input := TextInput {
+                                x: 1px + root.icon-btn + 8px;
+                                y: 0;
+                                height: parent.height;
+                                width: max(0px, parent.width - (1px + root.icon-btn + 8px)
+                                    - (root.icon-del + 4px) - 8px + 8px);
+                                single-line: true;
+                                vertical-alignment: center;
+                                font-size: root.fs-todo;
+                                // CSS `leading-snug` = 1.375 × 字号；Slint 自然行高实测为 1.344 × 字号，
+                                // 故 1.375 / 1.344 ≈ 1.023。单行 + 垂直居中下影响很小，但保持同源换算。
+                                                                line-height-factor: 1.023;
+                                // 完成态：颜色 muted/0.62。
+                                // 旧版还有 `line-through`，但 Slint 的 TextInput
+                                // 没有 text-decoration，只能靠降色表达（见交付说明）。
+                                color: row.done ? root.muted-soft : root.pal.text;
+                                selection-background-color: root.pal.accent.transparentize(0.55);
+                                selection-foreground-color: root.pal.on-accent;
+
+                                text: row.text;
+                                edited => {
+                                    root.on-edit-todo(i, self.text);
+                                    root.flash-saved();
+                                }
+                            }
+
+                            // 删除线（P1-2）：Slint 的 `TextInput` **没有**
+                            // `text-decoration`，所以旧版的 `line-through` 做不出来，
+                            // 只能叠一条 1px 的 Rectangle 假装。
+                            //
+                            // 三个细节：
+                            //  * **垂直位置**：行内输入框是 `vertical-alignment: center`，
+                            //    单行文字的中线就是行高的中点，所以线放在
+                            //    `(parent.height - 1px) / 2`，而不是基线或顶部。
+                            //  * **宽度**：优先取文字**实际宽度**（下面那个隐藏的
+                            //    `todo-measure` 用同一套字号量出 preferred-width），
+                            //    再夹进输入框可见宽度——否则长文字会把线画到删除按钮上。
+                            //    文字为空时宽度自然是 0，线不出现。
+                            //  * **画在输入框之上**：声明顺序在 `todo-input` 之后，
+                            //    Slint 没有 z-index，后声明者在上层。
+                            if row.done : Rectangle {
+                                x: todo-input.x;
+                                y: (parent.height - 1px) / 2;
+                                width: min(
+                                    max(0px, todo-measure.preferred-width),
+                                    todo-input.width);
+                                height: 1px;
+                                background: root.muted-soft;
+                            }
+
+                            // 只用来量文字实际宽度的隐藏尺子（不参与布局、不显示）。
+                            // 字号 / 行高因子必须和 `todo-input` 完全一致，
+                            // 否则量出来的宽度和真正渲染的字对不上。
+                            todo-measure := Text {
+                                visible: false;
+                                x: 0;
+                                y: 0;
+                                text: row.text;
+                                font-size: root.fs-todo;
+                                line-height-factor: 1.023;
+                            }
+
+                            // 删除。旧版 `p-0.5` + 图标 0.75em、默认 opacity 0、
+                            // 行 hover 才显形（group-hover:opacity-100）。
+                            Rectangle {
+                                x: parent.width - 8px - (root.icon-del + 4px);
+                                y: (parent.height - (root.icon-del + 4px)) / 2;
+                                width: root.icon-del + 4px;
+                                height: root.icon-del + 4px;
+                                border-radius: 4px;
+                                background: del-touch.has-hover
+                                    ? root.pal.danger.transparentize(0.9)
+                                    : transparent;
+                                opacity: del-touch.has-hover
+                                    ? 1.0
+                                    : (row-touch.has-hover ? 1.0 : 0.0);
+
+                                Path {
+                                    x: (parent.width - root.icon-del) / 2;
+                                    y: (parent.height - root.icon-del) / 2;
+                                    width: root.icon-del;
+                                    height: root.icon-del;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    stroke: del-touch.has-hover
+                                        ? root.pal.danger
+                                        : root.faint-color;
+                                    stroke-width: root.sw-del;
+                                    stroke-line-cap: round;
+                                    fill: transparent;
+                                    commands: "M 6 6 L 18 18 M 18 6 L 6 18";
+                                }
+
+                                del-touch := TouchArea {
+                                    clicked => { root.on-delete-todo(i); }
+                                    mouse-cursor: pointer;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 待办列表滚动条（旧版 `ul.note-scroll` 上的 6px 滚动条）。
+                // 与 `todo-flick` 同顶同高、贴右边沿：200% DPI 实测旧版
+                // thumb 在 x466–477 物理 = 233–238.5 逻辑，本组件落 233–239。
+                todo-scroll := ScrollThumb {
+                    x: parent.width - self.width;
+                    y: root.todo-head-h + 6px;
+                    viewport-h: todo-flick.height;
+                    content-h: todo-flick.content-height;
+                    content-offset: -todo-flick.content-y;
+                    bar-w: root.scrollbar-w;
+                    min-thumb: root.scrollbar-min-thumb;
+                    base-color: root.scrollbar-thumb;
+                    hover-color: root.scrollbar-thumb-hover;
+                    dragged(o) => { todo-flick.content-y = -o; }
+                }
+
+                // 添加待办：`px-3 pt-1 pb-2` 的外框 + `rounded-lg` 的输入栏，
+                // 输入栏默认 `icon/(alpha×0.05)`，focus 时 `icon/(alpha×0.08)`。
+                Rectangle {
+                    x: 12px;
+                    y: parent.height - root.add-form-h;
+                    width: parent.width - 24px;
+                    height: root.add-form-h;
+                    background: transparent;
+
+                    Rectangle {
+                        x: 0;
+                        y: 4px;
+                        width: parent.width;
+                        height: root.add-bar-h;
+                        border-radius: 8px;
+                        background: add-input.has-focus ? root.subtle-bg-focus : root.subtle-bg;
+
+                        // 「＋」：0.75em、颜色 icon/0.4、`px-2`(8px)
+                        Text {
+                            x: 8px;
+                            y: 0;
+                            width: root.fs-plus;
+                            height: parent.height;
+                            text: "＋";
+                            color: root.faint-color;
+                            font-size: root.fs-plus;
+                            vertical-alignment: center;
+                        }
+
+                        // 输入框从「＋」右侧 `gap-1.5`(6px) 开始
+                        add-input := TextInput {
+                            x: 8px + root.fs-plus + 6px;
+                            y: 0;
+                            width: parent.width - 8px - root.fs-plus - 6px - 8px;
+                            height: parent.height;
+                            single-line: true;
+                            vertical-alignment: center;
+                            font-size: root.fs-todo;
+                            line-height-factor: 1.023;
+                            color: root.pal.text;
+                            selection-background-color: root.pal.accent.transparentize(0.55);
+                            selection-foreground-color: root.pal.on-accent;
+                            text: "";
+                            accepted => {
+                                if (self.text != "") {
+                                    root.on-add-todo(self.text);
+                                    self.text = "";
+                                    root.flash-saved();
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: add-input.text == "";
+                            x: add-input.x;
+                            y: 0;
+                            width: add-input.width;
+                            height: parent.height;
+                            text: "添加待办，回车确认";
+                            color: root.placeholder-color;
+                            font-size: root.fs-todo;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ============================================================ 右键菜单
+        //
+        // 自绘 overlay，不用 `PopupWindow`（spike 实测：被 clamp 在父窗口内，
+        // 贴边裁条目；便签最小 240×260，必被裁）。
+        if root.menu-open : Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: transparent;
+
+            // 点外部关闭（盖住整窗；菜单声明在它之后，压在它上面）
+            TouchArea {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.menu-kind = MenuKind.closed; }
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.right
+                        && event.kind == PointerEventKind.down) {
+                        root.menu-kind = MenuKind.closed;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: root.menu-pos.x;
+                y: root.menu-pos.y;
+                width: root.menu-w;
+                height: root.menu-h;
+                // 旧版 `rounded-[10px]` + `p-1`
+                border-radius: 10px;
+                // 菜单沿用便签自己的表面色，但保持可读：卡片再透，菜单也不低于 94%。
+                background: root.pal.surface.transparentize(1.0 - max(root.alpha, 0.94));
+                border-width: 1px;
+                border-color: root.pal.border.transparentize(0.84);
+
+                VerticalLayout {
+                    // 四条边都用同一个 `menu-pad`：之前 `height` 没写死，
+                    // 布局按子项 preferred 反推高度，和 `menu-h` 的算式各算一遍，
+                    // 差一个下边距就露成"底部边框短了一截"。
+                    x: root.menu-pad;
+                    y: root.menu-pad;
+                    width: parent.width - root.menu-pad * 2;
+                    height: parent.height - root.menu-pad * 2;
+                    spacing: 0px;
+
+                    if root.menu-kind == MenuKind.editing : MenuRow {
+                        label: "剪切";
+                        shortcut: "Ctrl+X";
+                        // 旧版 `disabled: !contextSelection`：没有选中内容时置灰。
+                        // Slint 的 TextInput 给出 `cursor-position-byte-offset` 与
+                        // `anchor-position-byte-offset`，两者不相等 = 真的有选区。
+                        enabled: root.has-selection;
+                        color-index: root.color-index;
+                        dark-mode: root.dark-mode;
+                        card-alpha: root.alpha;
+                        font-px: root.font-px;
+                        chosen => { root.on-clipboard("cut"); root.menu-kind = MenuKind.closed; }
+                    }
+                    if root.menu-kind == MenuKind.editing : MenuRow {
+                        label: "复制";
+                        shortcut: "Ctrl+C";
+                        enabled: root.has-selection;
+                        color-index: root.color-index;
+                        dark-mode: root.dark-mode;
+                        card-alpha: root.alpha;
+                        font-px: root.font-px;
+                        chosen => { root.on-clipboard("copy"); root.menu-kind = MenuKind.closed; }
+                    }
+                    if root.menu-kind == MenuKind.editing : MenuRow {
+                        label: "粘贴";
+                        shortcut: "Ctrl+V";
+                        color-index: root.color-index;
+                        dark-mode: root.dark-mode;
+                        card-alpha: root.alpha;
+                        font-px: root.font-px;
+                        chosen => { root.on-clipboard("paste"); root.menu-kind = MenuKind.closed; }
+                    }
+                    if root.menu-kind == MenuKind.editing : MenuRow {
+                        label: "全选";
+                        shortcut: "Ctrl+A";
+                        color-index: root.color-index;
+                        dark-mode: root.dark-mode;
+                        card-alpha: root.alpha;
+                        font-px: root.font-px;
+                        chosen => { root.on-clipboard("select-all"); root.menu-kind = MenuKind.closed; }
+                    }
+                    // 分隔线只在编辑菜单里出现：**单条菜单不以分隔线开头**（旧版坑）。
+                    // 旧版 `mx-1 my-1 h-px`：上下各 4px + 1px，合计 `menu-sep-h`。
+                    if root.menu-kind == MenuKind.editing : Rectangle {
+                        preferred-height: root.menu-sep-h;
+                        background: transparent;
+
+                        Rectangle {
+                            x: 4px;
+                            y: 4px;
+                            width: parent.width - 8px;
+                            height: 1px;
+                            background: root.divider;
+                        }
+                    }
+                    MenuRow {
+                        label: "新建便签";
+                        color-index: root.color-index;
+                        dark-mode: root.dark-mode;
+                        card-alpha: root.alpha;
+                        font-px: root.font-px;
+                        chosen => { root.on-new-note(); root.menu-kind = MenuKind.closed; }
+                    }
+                }
+            }
+        }
+
+        // ============================================================ 字号提示
+        // 旧版：`absolute bottom-3 right-3 rounded-full px-2.5 py-1 text-[0.6875em]`，
+        // 底色 `icon/(alpha×0.08)`。
+        if root.toast-visible : Rectangle {
+            x: parent.width - self.width - 12px;
+            y: parent.height - self.height - 12px;
+            width: toast-label.preferred-width + 20px;
+            height: root.toast-h;
+            border-radius: 999px;
+            background: root.subtle-bg-focus;
+            border-width: 1px;
+            border-color: root.card-border;
+
+            toast-label := Text {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                text: root.toast-text;
+                color: root.pal.text;
+                font-size: root.fs-toast;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // ============================================================ 浮动按钮组
+    //
+    // 图钉 + 齿轮：**在卡片外面**（旧版 App.tsx 的 z-20 浮动组）。
+    // Slint 没有 z-index，声明顺序即层级 —— 放在卡片之后才浮在卡片之上。
+    // 高度恒为 Metrics.bar-height，与标题栏同一垂直中心（旧版踩过 36 vs 40 的坑）。
+    Rectangle {
+        x: parent.width - 4px - root.float-group-w;
+        y: 0;
+        width: root.float-group-w;
+        height: Metrics.bar-height;
+        background: transparent;
+
+        // ---------- 图钉：置顶态换成 45° 旋转后的命令串（Rectangle/Path 不能旋转）
+        Rectangle {
+            x: 0;
+            y: (parent.height - root.float-box) / 2 + root.float-nudge-y;
+            width: root.float-box;
+            height: root.float-box;
+            // p-[7px] 的圆形按钮：圆角 = 999px，按钮本身就是图标 + 2×7
+            border-radius: 999px;
+            // 图钉不要 hover 底色块（旧版明确：无外圈、无底色）
+            background: transparent;
+
+            Path {
+                x: (parent.width - root.icon-btn) / 2;
+                y: (parent.height - root.icon-btn) / 2;
+                width: root.icon-btn;
+                height: root.icon-btn;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.pinned
+                    ? root.icon-strong
+                    : (pin-touch.has-hover ? root.icon-strong : root.icon-button);
+                stroke-width: root.sw-btn;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+                // 竖直图钉 / 同一个图钉绕中心 (12,12) 转 45° 后的坐标（预先算好）
+                commands: root.pinned
+                    ? "M 16.60 3.87 L 20.13 7.40 L 15.68 10.87 L 15.75 16.03 L 14.40 17.37 L 6.63 9.60 L 7.97 8.25 L 13.13 8.32 Z M 10.52 13.48 L 5.64 18.36"
+                    : "M 9.5 3 L 14.5 3 L 13.8 8.6 L 17.5 12.2 L 17.5 14.1 L 6.5 14.1 L 6.5 12.2 L 10.2 8.6 Z M 12 14.1 L 12 21";
+            }
+
+            pin-touch := TouchArea {
+                clicked => { root.on-toggle-pin(); }
+                mouse-cursor: pointer;
+            }
+        }
+
+        // ---------- 齿轮（设置）：两条滑杆 + 两个圆环游标（旧版 GearIcon 造型）
+        Rectangle {
+            x: root.float-box + 2px;
+            y: (parent.height - root.float-box) / 2 + root.float-nudge-y;
+            width: root.float-box;
+            height: root.float-box;
+            border-radius: 999px;
+            // 按下观感只由 Rust 的 settings-open 决定，不看本地点击
+            background: root.settings-open
+                ? root.pal.icon.transparentize(1.0 - root.alpha * 0.12)
+                : transparent;
+
+            Path {
+                x: (parent.width - root.icon-btn) / 2;
+                y: (parent.height - root.icon-btn) / 2;
+                width: root.icon-btn;
+                height: root.icon-btn;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.settings-open ? root.icon-active : root.icon-button;
+                stroke-width: root.sw-btn;
+                stroke-line-cap: round;
+                fill: transparent;
+                // 4 条滑杆 + 2 个 r=2.3 的圆（两段半圆弧拼成整圆）
+                commands: "M 4 7 L 12 7 M 17 7 L 20 7 M 4 17 L 7 17 M 12 17 L 20 17"
+                    + " M 12.2 7 A 2.3 2.3 0 1 1 16.8 7 A 2.3 2.3 0 1 1 12.2 7"
+                    + " M 7.2 17 A 2.3 2.3 0 1 1 11.8 17 A 2.3 2.3 0 1 1 7.2 17";
+            }
+
+            gear-touch := TouchArea {
+                clicked => { root.on-open-settings(); }
+                mouse-cursor: pointer;
+            }
+        }
+    }
+    } // key-root
+
+    // ============================================================ 纯函数
+    // 全部 `pure`：编译器会折成常量，运行期零分配。
+
+    /// 把比例夹进"两块都还看得见"的区间。
+    ///
+    /// 上下限按**像素**算而不是写死 0.18 / 0.82：同一个比例在 260px 高的便签
+    /// 里是 100px 的待办区、在 840px 高的便签里就是 320px，只有像素下限才
+    /// 跟"能不能用"对得上（旧版 split.ts 的结论）。
+    public pure function clamp-ratio(next: float) -> float {
+        if (!(root.avail-px > 0.0)) { return 0.0; }
+        if (root.avail-px < (Metrics.min-text + Metrics.min-todo) / 1px) { return 0.5; }
+        let lo = (Metrics.min-todo / 1px) / root.avail-px;
+        let hi = 1.0 - (Metrics.min-text / 1px) / root.avail-px;
+        return max(lo, min(hi, next));
+    }
+
+    /// 当前真实比例。没拖过（split-ratio == 0）时按现有高度反推，
+    /// 这样方向键微调能从当前位置接着走，而不是从 0 跳一下。
+    public pure function current-ratio() -> float {
+        if (self.split-ratio > 0.0) { return self.split-ratio; }
+        if (!(root.avail-px > 0.0)) { return 0.0; }
+        return (self.todo-h / 1px) / root.avail-px;
+    }
+
+    /// 方向键微调：`delta > 0` 让待办变大。
+    public function nudge-split(delta: float) {
+        self.split-ratio = self.clamp-ratio(self.current-ratio() + delta);
+        self.on-split-changed(self.split-ratio);
+        self.on-split-committed(self.split-ratio);
+    }
+
+    /// 把菜单夹在窗口内；贴右/下边时向左/上翻，而不是被裁掉。
+    public pure function clamp-menu(pos: Point) -> Point {
+        return {
+            x: min(max(4px, pos.x), max(4px, self.width - self.menu-w - 4px)),
+            y: min(max(4px, pos.y), max(4px, self.height - self.menu-h - 4px)),
+        };
+    }
+}

@@ -1,20 +1,27 @@
-# 依赖 / 构建产物
+# ---- Rust / Slint（当前实现） ----
+/target
+**/*.rs.bk
+*.pdb
+*.ilk
+cargo-target/
+
+# ---- 旧 Tauri 版（legacy/，仅存档，不参与构建） ----
 node_modules/
 dist/
-src-tauri/target/
-src-tauri/gen/schemas/
+legacy/node_modules/
+legacy/dist/
+legacy/src-tauri/target/
+legacy/src-tauri/gen/schemas/
+legacy/src-tauri/icons/source.png
 
-# 图标生成的中间文件（保留生成好的 png/ico）
-src-tauri/icons/source.png
-
-# 编辑器 / 系统
+# ---- 编辑器 / 系统 ----
 .vscode/*
 !.vscode/extensions.json
 .idea/
 .DS_Store
 Thumbs.db
 
-# 日志
+# ---- 日志 ----
 npm-debug.log*
 yarn-error.log*
 *.log

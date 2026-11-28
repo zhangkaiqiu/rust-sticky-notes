@@ -1,5 +1,10 @@
 # 几何与交互约定
 
+> **⚠️ 本文描述的是 0.5.x（Tauri 2 + WebView2）架构，已于 1.0 被 Slint 实现取代。**
+> 源码归档在 [`legacy/`](../legacy/)，文中 `src/`、`src-tauri/` 路径均指那里。
+> 1.0 的架构见 [`docs/architecture.md`](architecture.md) 与
+> [`docs/slint-rewrite/02-contract.md`](slint-rewrite/02-contract.md)。
+
 > 这份文档记录**已经踩过的坑**和对应的硬性规则。新增 UI 时先读一遍，
 > 比事后调 bug 便宜得多。
 

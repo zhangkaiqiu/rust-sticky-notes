@@ -1,0 +1,117 @@
+// 系统托盘 —— 独立顶层组件（不是一个 Window）。
+// ================================================================
+// 为什么单独一个文件：`SystemTrayIcon` 必须是**根组件**，不能塞进 Window 里。
+// 但 `build.rs` 只编译 `ui/note.slint` 一个入口，所以必须由 note.slint
+// `export { TrayIcon } from "tray.slint";` 再导出一次——只有最后一次 compile
+// 的产物对 `include_modules!()` 可见（见 docs/slint-rewrite/01-plan.md）。
+//
+// 托盘菜单的**职责边界**（契约 02 §2 第 7 条 + 0.4.2 的调整）：
+//   ✅ 便签列表 / 新建 / 全部显示 / 全部隐藏 / 开机自启 / 退出 / 导出诊断
+//   ❌ 改名、改色、隐藏单张、删除单张 —— 这些只属于设置面板
+// 特别注意：**开机自启和退出程序只在托盘里**，设置面板里一个都不许有。
+//
+// `MenuItem` 的 `shortcut` 在托盘菜单里会被忽略（tray 不绑定焦点窗口），
+// 所以这里一个都不声明。
+// ================================================================
+
+/// 托盘菜单里的一条便签。
+///
+/// 只带 id 和标题：菜单项只需要这两个，其余字段（正文/外观）跟菜单无关，
+/// 传过来只是多一次克隆。
+export struct TrayNote {
+    id: string,
+    title: string,
+}
+
+export component TrayIcon inherits SystemTrayIcon {
+    // ------------------------------------------------------------ 数据（in）
+    //
+    // `icon` 与 `tooltip` 是 `SystemTrayIcon` **自带的属性**，不能重新声明
+    //（会报 "Cannot override property"），而且生成代码里也没给它们导出 setter。
+    // 所以这里开两个自己的属性，在下面**绑定**上去：
+    // Rust 改 `tray-icon` / `tray-tooltip`，基类的 icon/tooltip 跟着变。
+    in property <image> tray-icon;
+    in property <string> tray-tooltip: "便签";
+
+    icon: self.tray-icon;
+    tooltip: self.tray-tooltip;
+
+    /// 菜单里的便签列表（Rust 侧已截断到 20 条）。
+    in property <[TrayNote]> notes;
+    /// 超出 20 条时显示「…另有 N 张」。
+    in property <int> overflow: 0;
+    /// 开机自启当前状态（勾选项）。
+    in property <bool> autostart: false;
+
+    // ------------------------------------------------------------ 回调（out）
+    /// 左键点击托盘图标（唤起/聚焦便签）。转发内置 `clicked`，
+    /// 因为内置 callback 在部分绑定版本里不一定导出成 `on_clicked`。
+    callback on-tray-clicked;
+    /// 点某条便签 → 唤起它。用**索引**而不是 id：
+    /// 菜单项在 `for` 里拿不到 id 之外的稳定引用，索引最直接。
+    callback on-activate-note(index: int);
+    callback on-new-note;
+    callback on-show-all;
+    callback on-hide-all;
+    callback on-toggle-autostart;
+    callback on-export-diagnostics;
+    callback on-quit;
+
+    visible: true;
+
+    clicked => {
+        root.on-tray-clicked();
+    }
+
+    Menu {
+        // -------------------------------------------------- 便签列表
+        for entry[i] in root.notes : MenuItem {
+            title: entry.title == "" ? "（未命名）" : entry.title;
+            activated => { root.on-activate-note(i); }
+        }
+
+        // 有便签时才有这条"另有 N 张"（不可点，纯说明）
+        if root.overflow > 0 : MenuItem {
+            title: "…另有 " + root.overflow + " 张";
+            enabled: false;
+        }
+
+        // 分隔线不能出现在菜单开头/结尾，所以夹在中间
+        if root.notes.length > 0 : MenuSeparator { }
+
+        MenuItem {
+            title: "新建便签";
+            activated => { root.on-new-note(); }
+        }
+        MenuItem {
+            title: "全部显示";
+            activated => { root.on-show-all(); }
+        }
+        MenuItem {
+            title: "全部隐藏";
+            activated => { root.on-hide-all(); }
+        }
+
+        MenuSeparator { }
+
+        // 开机自启：勾选项，唯一的开关入口
+        MenuItem {
+            title: "开机自启";
+            checkable: true;
+            checked: root.autostart;
+            activated => { root.on-toggle-autostart(); }
+        }
+
+        MenuSeparator { }
+
+        MenuItem {
+            title: "导出诊断";
+            activated => { root.on-export-diagnostics(); }
+        }
+        // 退出程序：唯一入口（设置面板里不许有）
+        MenuItem {
+            title: "退出";
+            activated => { root.on-quit(); }
+        }
+    }
+}

@@ -4,103 +4,101 @@
 
 | 层 | 选型 |
 | --- | --- |
-| 外壳 | Tauri 2（Rust） |
-| 前端 | React 18 + TypeScript + Vite 6 |
-| 样式 | Tailwind CSS 3 |
-| 持久化 | 单个 JSON 文件，`serde` + `serde_json`（不用数据库、不用 plugin-store） |
-| 自启 | `tauri-plugin-autostart` v2（HKCU Run 键） |
-| 托盘 | Tauri 2 内置 `TrayIconBuilder` |
-| Win32 交互 | `windows` 0.62（版本与 tauri 2.12 内部依赖一致，复用同一份 crate，不额外增加编译量） |
+| UI | **Slint 1.19**（femtovg 渲染器 + winit 后端） |
+| 语言 | Rust（MSRV 1.95） |
+| 持久化 | 单个 JSON 文件，`serde` + `serde_json`（不用数据库） |
+| 自启 | 直接写 HKCU `Run` 键（不再依赖 plugin） |
+| 托盘 | Slint 内置 `SystemTrayIcon` |
+| Win32 交互 | `windows` 0.62（无边框、owner=Progman、z 序钩子、IME 过滤） |
+
+**没有任何 WebView / JS / Node 构建链。** 这是 1.0 相比 0.5.x 的核心变化。
 
 ## 目录结构
 
 ```
 rust-sticky-notes/
-├── index.html                  # 透明背景的挂载页
-├── package.json
-├── vite.config.ts              # 固定 1420 端口给 tauri dev 用
-├── tailwind.config.js
-├── postcss.config.js
-├── tsconfig.json
+├── Cargo.toml
+├── build.rs                    # slint-build 单入口：只编译 ui/note.slint
+├── assets/icon.png             # 应用 / 托盘图标（编译期 include_bytes! 嵌入）
 ├── LICENSE                     # MIT
-├── docs/                       # 本目录：分层后的详细文档
-├── scripts/gen_icon.py         # 用 Pillow 生成 1024px 源图标（一次性脚本）
-├── scripts/measure-startup.ps1 # 启动耗时测量
-├── scripts/check-zorder.ps1    # **窗口层级回归断言**（--dump / --check 驱动，见 diagnostics.md）
-├── src/                        # 前端
-│   ├── main.tsx
-│   ├── App.tsx                 # 单窗口状态编排 + 防抖保存（每个窗口只管自己那张便签）
-│   ├── api.ts                  # invoke 封装
-│   ├── theme.ts                # 6 套配色 × 浅/深、字号、透明度 → CSS 变量
-│   ├── types.ts                # 与 Rust store 结构对应
-│   ├── styles.css              # Tailwind + 主题变量 / 滚动条 / 滑块
-│   └── components/
-│       ├── TopBar.tsx          # 拖动区 + 可编辑标题 + 图钉（旋转 45°）+ 设置
-│       ├── TodoList.tsx        # 待办增删改勾选
-│       ├── SettingsPanel.tsx   # 配色/字号/主题/透明度 + 置顶/隐藏/删除（只放本便签的项）
-│       └── icons.tsx           # 内联 SVG，无图标库依赖
-└── src-tauri/
-    ├── Cargo.toml
-    ├── build.rs
-    ├── tauri.conf.json         # 不在配置里预建窗口，全部由 Rust 按便签创建
-    ├── capabilities/default.json
-    ├── icons/                  # 由 `tauri icon` 生成
-    └── src/
-        ├── main.rs
-        ├── lib.rs              # 命令 + 每便签窗口 + 托盘 + 几何持久化 + 调试命令行分发
-        ├── store.rs            # store.json v2 读写（v1 迁移 + 原子替换）
-        ├── cli.rs              # --dump / --check / --set-pin 等隐藏调试参数解析
-        ├── diagnostics.rs      # 窗口/数据快照（JSON）+ 6 条层级不变量断言
-        └── win_desktop_pin.rs  # 抵抗 Win+D（owner = Progman）+ 图钉，每个窗口只操作自己
+├── docs/                       # 设计文档与契约
+├── scripts/                    # 校验与测量脚本
+├── ui/                         # Slint 界面（声明式）
+│   ├── note.slint              # 便签窗口：标题栏 / 正文 / 待办 / 右键菜单 / 分割线
+│   ├── settings.slint          # 设置面板（独立窗口）
+│   ├── theme.slint             # 12 套色板 + 几何常量（唯一事实源）
+│   └── tray.slint              # 托盘菜单
+├── src/
+│   ├── main.rs                 # 启动顺序：store → cli → ipc → backend → app
+│   ├── store.rs                # store.json v2 读写（v1 迁移 + 原子替换 + 每日备份）
+│   ├── cli.rs                  # --dump / --check / --set-pin 等参数解析
+│   ├── ipc.rs                  # 单实例命名互斥体 + WM_COPYDATA 命令转发
+│   ├── app.rs                  # 编排：窗口 / 托盘 / 几何持久化 / 面板跟随
+│   └── win/                    # Windows 原生层
+│       ├── mod.rs              # 对外只暴露这一层，app.rs 不出现 windows crate 类型
+│       ├── window.rs           # HWND、无边框、边缘拉伸、标题栏拖动、IME 过滤
+│       ├── layer.rs            # owner=Progman、置顶、z 序冻结钩子、面板跟随
+│       ├── diag.rs             # 只读采集 + 6 条层级不变量（--dump / --check）
+│       └── stub.rs             # 非 Windows 空实现
+└── legacy/                     # 0.5.x Tauri 源码存档，**不参与构建**
 ```
 
-## 运行
+## 关键设计
 
-首次需要 Node 18+、Rust 1.77+（stable-msvc）、MSVC Build Tools、WebView2 Runtime（Win11 自带）。
+### `build.rs` 单入口
+
+`slint_build::compile()` 一次只能产出一个生成文件，`slint::include_modules!()`
+读的是 `SLINT_INCLUDE_GENERATED` 环境变量。所以**只有 `ui/note.slint` 是编译入口**，
+`theme.slint` / `settings.slint` / `tray.slint` 靠 `import` + `export { X } from "..."`
+被带进来。新增窗口组件时不要另开入口。
+
+### `ui/` 是视觉的唯一事实源
+
+所有字面量（字号、间距、色值、圆角）只许出现在 `ui/theme.slint`。其它文件一律引用，
+避免出现「标题栏 40px、按钮组自己写 36px」这类两个源打架。
+
+- `1em = 便签字号`（14 / 16 / 18px），所有尺寸都是 em 派生
+- 12 套色板逐字节搬自 0.5.x 的 `src/theme.ts`，一个通道都不许自己调
+
+### `src/win/` 是平台差异的唯一收口
+
+`app.rs` 里不出现任何 `windows` crate 类型。所有 `unsafe` Win32 调用关在 `win/` 里，
+非 Windows 编译成空实现。
+
+## 构建
+
+只要 Rust stable。**不需要 npm / node / pnpm。**
 
 ```powershell
-npm install
-npm run tauri dev      # 开发模式（Vite HMR + Rust 热重启）
+cargo build --release
+# 产物：target\release\rust-sticky-notes.exe（约 8.4 MB 单文件）
 ```
 
-只调前端时也可以 `npm run dev`（浏览器里看不到托盘、置顶等原生能力）。
+图标已 `include_bytes!` 嵌进 exe，无需外部文件。
 
-## 打包
+### 体积优化
 
-```powershell
-npm run tauri build -- --no-bundle
+`Cargo.toml` 的 release profile 已开：
+
+```toml
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"
 ```
 
-产物：
+实测 `panic = "abort"` 让体积从 7,986,176 降到 7,114,752 字节（-871 KB），
+与 winit / femtovg 无冲突。
 
-- 可执行文件：`src-tauri/target/release/rust-sticky-notes.exe`
-- 安装包（去掉 `--no-bundle` 时）：`src-tauri/target/release/bundle/nsis/Rust_Sticky_Notes_<version>_x64-setup.exe`
+## 运行期依赖
 
-**必须走 Tauri CLI**：直接 `cargo build --release` 不会带上 `custom-protocol` 特性，
-打出来的 exe 会去连 `localhost:1420`，显示"无法访问此页面"（见 [diagnostics.md](diagnostics.md) 最后一节）。
+无。exe 可直接拷到任何 Win10 1809+ / Win11 运行。
 
-**打包前必须退出正在运行的实例**：便签常驻托盘，exe 被运行时 `tauri build` 会报
-`failed to remove ... .exe: 拒绝访问 (os error 5)`。从托盘"退出应用"后再打包。
+## 相关文档
 
-NSIS 安装模式为 `currentUser`（不需要管理员权限）。
-
-## 启动速度怎么测
-
-```powershell
-npm run tauri build -- --no-bundle      # 只出 exe，跳 NSIS 打包，快
-pwsh -File scripts/measure-startup.ps1  # 连测 5 次（会自动杀掉残留实例）
-```
-
-脚本量两段：**进程启动 → 窗口可见**、**窗口可见 → 首帧**（窗口中心采样到便签底色即算首帧）。
-
-注意：`npm run tauri dev` 带 Vite dev server + devtools + debug 构建，启动慢一倍以上，**不代表真实体验**，
-测启动一律用 release exe。
-
-本机实测（release，WebView2 已在内存中，3840×2160@200%）：
-
-| 场景 | 窗口可见 | 首帧 |
-| --- | --- | --- |
-| 第 1 次（冷一点） | 327 ms | 459 ms |
-| 第 2–5 次 | ~220 ms | ~320 ms |
-
-开机后第一次启动会明显慢于上表（WebView2 运行时进程要冷启动），这张表是"热启动"水平。
+- [数据与存储](data-and-storage.md)
+- [窗口层级](window-layering.md)
+- [诊断与断言](diagnostics.md)
+- [UI 约定](ui-conventions.md)
+- [Slint 重写规划](slint-rewrite/01-plan.md) / [技术契约](slint-rewrite/02-contract.md)

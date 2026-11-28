@@ -1,5 +1,10 @@
 # 窗口层级：Win+D 抵抗、置顶与契约
 
+> **⚠️ 本文描述的是 0.5.x（Tauri 2 + WebView2）架构，已于 1.0 被 Slint 实现取代。**
+> 源码归档在 [`legacy/`](../legacy/)，文中 `src/`、`src-tauri/` 路径均指那里。
+> 1.0 的架构见 [`docs/architecture.md`](architecture.md) 与
+> [`docs/slint-rewrite/02-contract.md`](slint-rewrite/02-contract.md)。
+
 这是整个项目最容易踩坑的部分。改 `src-tauri/src/win_desktop_pin.rs`、图钉、折叠、新建窗口之前，
 **先读完 [契约](#层级契约) 和 [历史坑位](#层级与置顶历史坑位速查)**，改完跑一遍
 `powershell -File scripts\check-zorder.ps1`，全绿才算完。
