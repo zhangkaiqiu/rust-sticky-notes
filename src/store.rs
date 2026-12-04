@@ -32,6 +32,8 @@
 //! 本模块不依赖 `windows` crate 的任何 feature（本地日期用 kernel32 的 `GetLocalTime`
 //! 直接声明，见 [`local_date_stamp`]），以免数据层被 Cargo 特性开关牵连。
 
+use crate::log::{logerr, logln};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -365,7 +367,7 @@ pub fn load_from(path: &Path) -> Loaded {
         Ok(raw) => raw,
         Err(err) => {
             if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("[store] 读取 {} 失败：{err}", path.display());
+                logerr!("[store] 读取 {} 失败：{err}", path.display());
             }
             return default();
         }
@@ -374,7 +376,7 @@ pub fn load_from(path: &Path) -> Loaded {
     let value: Value = match serde_json::from_str(&raw) {
         Ok(value) => value,
         Err(err) => {
-            eprintln!("[store] 解析 {} 失败，使用默认数据：{err}", path.display());
+            logerr!("[store] 解析 {} 失败，使用默认数据：{err}", path.display());
             return default();
         }
     };
@@ -382,8 +384,8 @@ pub fn load_from(path: &Path) -> Loaded {
     if !is_v2(&value) {
         let legacy: LegacyStore = serde_json::from_value(value).unwrap_or_default();
         match backup_v1(path) {
-            Ok(backup) => println!("[store] 已备份 v1 数据：{}", backup.display()),
-            Err(err) => eprintln!("[store] 备份 v1 数据失败（继续迁移）：{err}"),
+            Ok(backup) => logln!("[store] 已备份 v1 数据：{}", backup.display()),
+            Err(err) => logerr!("[store] 备份 v1 数据失败（继续迁移）：{err}"),
         }
         return Loaded {
             store: migrate(legacy),
@@ -400,7 +402,7 @@ pub fn load_from(path: &Path) -> Loaded {
             }
         }
         Err(err) => {
-            eprintln!("[store] v2 数据解析失败，使用默认数据：{err}");
+            logerr!("[store] v2 数据解析失败，使用默认数据：{err}");
             default()
         }
     }
@@ -483,10 +485,10 @@ fn backup_daily(path: &Path) {
     }
     match std::fs::copy(path, &backup) {
         Ok(_) => {
-            println!("[store] 已创建每日备份：{}", backup.display());
+            logln!("[store] 已创建每日备份：{}", backup.display());
             prune_backups(path);
         }
-        Err(err) => eprintln!("[store] 每日备份失败（忽略，不影响保存）：{err}"),
+        Err(err) => logerr!("[store] 每日备份失败（忽略，不影响保存）：{err}"),
     }
 }
 
@@ -512,8 +514,8 @@ fn prune_backups(store_path: &Path) {
     let excess = names.len() - BACKUP_KEEP;
     for name in names.into_iter().take(excess) {
         match std::fs::remove_file(dir.join(&name)) {
-            Ok(_) => println!("[store] 已清理过期备份：{name}"),
-            Err(err) => eprintln!("[store] 清理备份 {name} 失败（忽略）：{err}"),
+            Ok(_) => logln!("[store] 已清理过期备份：{name}"),
+            Err(err) => logerr!("[store] 清理备份 {name} 失败（忽略）：{err}"),
         }
     }
 }
@@ -716,11 +718,11 @@ pub fn resolve_location() -> Location {
     let portable_store = exe_dir.join(STORE_FILE_NAME);
     if !portable_store.exists() && appdata_store.exists() {
         match std::fs::copy(&appdata_store, &portable_store) {
-            Ok(_) => println!(
+            Ok(_) => logln!(
                 "[store] 便携模式首次启动：已从 {} 复制数据",
                 appdata_store.display()
             ),
-            Err(err) => eprintln!("[store] 便携模式复制数据失败：{err}"),
+            Err(err) => logerr!("[store] 便携模式复制数据失败：{err}"),
         }
     }
 
@@ -782,7 +784,7 @@ pub fn init() -> Result<Init, String> {
                 store: Mutex::new(store),
             })
             .map_err(|_| "store 已初始化".to_string())?;
-        println!(
+        logln!(
             "[store] 数据文件：{}{}",
             init.path.display(),
             if init.portable { "（便携模式）" } else { "" }

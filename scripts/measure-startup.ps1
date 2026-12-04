@@ -1,6 +1,6 @@
 # 测 Tauri 便签的冷/热启动：进程启动 -> 窗口可见 -> 首帧（窗口中心出现便签底色）
 param(
-  [string]$Exe = "D:\ai\rust-sticky-notes\target\release\rust-sticky-notes.exe",
+  [string]$Exe = "D:\ai\projects\rust-sticky-notes\target\release\rust-sticky-notes.exe",
   [int]$Runs = 5
 )
 

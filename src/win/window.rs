@@ -24,6 +24,8 @@
 //! 所以对外只提供 [`attach_when_ready`]：先试一次，失败就 `slint::Timer::single_shot`
 //! 以 [`ATTACH_POLL_INTERVAL`] 轮询，拿到就调一次回调、立刻停。
 
+use crate::log::logerr;
+
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -149,7 +151,7 @@ where
         tries.set(n);
         if n >= ATTACH_MAX_TRIES {
             timer_in_cb.stop();
-            eprintln!("[win] 等了 {} 次仍然拿不到 HWND，放弃原生补丁", ATTACH_MAX_TRIES);
+            logerr!("[win] 等了 {} 次仍然拿不到 HWND，放弃原生补丁", ATTACH_MAX_TRIES);
         }
     });
     // ⚠️ 必须泄漏这个 Rc：`slint::Timer` 一旦被 drop 就不会再触发，
@@ -294,7 +296,7 @@ pub fn set_no_activate(hwnd: HWND, on: bool) {
 #[allow(dead_code)] // 契约 02 §5.2：保留的 Win32 降级原语，默认不装
 pub fn set_owner_progman(hwnd: HWND) {
     let Some(progman) = super::layer::find_progman() else {
-        eprintln!("[win] 找不到 Progman，跳过 owner 绑定");
+        logerr!("[win] 找不到 Progman，跳过 owner 绑定");
         return;
     };
     unsafe {
@@ -463,7 +465,7 @@ where
     if !ok.as_bool() {
         // 装失败要把所有权收回来，否则泄漏
         drop(unsafe { Box::from_raw(raw) });
-        eprintln!("[win] SetWindowSubclass(拖动/拉伸) 失败");
+        logerr!("[win] SetWindowSubclass(拖动/拉伸) 失败");
     }
 }
 
@@ -524,7 +526,7 @@ pub fn install_ime_filter(hwnd: HWND) {
 
     let ok = unsafe { SetWindowSubclass(hwnd, Some(proc_), IME_SUBCLASS_ID, 0) };
     if !ok.as_bool() {
-        eprintln!("[win] SetWindowSubclass(IME 过滤) 失败，中文输入可能双插");
+        logerr!("[win] SetWindowSubclass(IME 过滤) 失败，中文输入可能双插");
     }
 }
 

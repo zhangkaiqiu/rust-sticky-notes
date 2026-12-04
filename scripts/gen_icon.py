@@ -47,5 +47,5 @@ for i, (left, width) in enumerate([(236, 548), (236, 470), (236, 372)]):
 lines = Image.composite(lines, Image.new("RGBA", (S, S), (0, 0, 0, 0)), mask)
 img = Image.alpha_composite(img, lines)
 
-img.save(r"D:\ai\rust-sticky-notes\src-tauri\icons\source.png")
+img.save(r"D:\ai\projects\rust-sticky-notes\src-tauri\icons\source.png")
 print("wrote source.png", img.size)

@@ -38,6 +38,8 @@
 //! | 几何落盘 | 400ms 防抖 | 把物理像素写回 `note.bounds` |
 //! | 外观（透明度）落盘 | 300ms 防抖 | 拖动滑块时不刷盘，只实时预览 |
 
+use crate::log::{logerr, logln};
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -306,7 +308,7 @@ impl App {
         let window = match NoteWindow::new() {
             Ok(window) => window,
             Err(err) => {
-                eprintln!("[app] 创建便签窗口失败：{err}");
+                logerr!("[app] 创建便签窗口失败：{err}");
                 return;
             }
         };
@@ -318,7 +320,7 @@ impl App {
         self.apply_geometry(&window, &note, restoring);
 
         if let Err(err) = window.show() {
-            eprintln!("[app] 显示便签失败：{err}");
+            logerr!("[app] 显示便签失败：{err}");
             return;
         }
 
@@ -852,7 +854,7 @@ impl App {
             let actual = win::layer::set_user_pinned(hwnd, pinned);
             if actual != pinned {
                 // 系统没接受（极少数：被别的 topmost 抢了），回写真实状态
-                eprintln!("[app] 置顶设置未生效，实际={actual}");
+                logerr!("[app] 置顶设置未生效，实际={actual}");
             }
         }
 
@@ -930,7 +932,7 @@ impl App {
         let panel = match SettingsWindow::new() {
             Ok(panel) => panel,
             Err(err) => {
-                eprintln!("[app] 创建设置面板失败：{err}");
+                logerr!("[app] 创建设置面板失败：{err}");
                 return false;
             }
         };
@@ -950,7 +952,7 @@ impl App {
             .set_position(slint::PhysicalPosition::new(x, y));
 
         if let Err(err) = panel.show() {
-            eprintln!("[app] 显示设置面板失败：{err}");
+            logerr!("[app] 显示设置面板失败：{err}");
             return false;
         }
 
@@ -982,7 +984,7 @@ impl App {
                     return;
                 };
                 win::attach_follower(note_hwnd, panel_hwnd);
-                eprintln!("[app] 面板跟随已挂载：settings-{note_id}");
+                logerr!("[app] 面板跟随已挂载：settings-{note_id}");
             });
         }
 
@@ -1151,7 +1153,7 @@ impl App {
         let note = match store::create_note() {
             Ok(note) => note,
             Err(err) => {
-                eprintln!("[app] 新建便签失败：{err}");
+                logerr!("[app] 新建便签失败：{err}");
                 return;
             }
         };
@@ -1178,7 +1180,7 @@ impl App {
             Ok(true) => {}
             Ok(false) => return,
             Err(err) => {
-                eprintln!("[app] 删除便签失败：{err}");
+                logerr!("[app] 删除便签失败：{err}");
                 return;
             }
         }
@@ -1300,7 +1302,7 @@ impl App {
         }
         if flush_text {
             if let Err(err) = store::flush() {
-                eprintln!("[app] 正文落盘失败：{err}");
+                logerr!("[app] 正文落盘失败：{err}");
             }
         }
 
@@ -1341,7 +1343,7 @@ impl App {
                 let _ = store::update_note(&id, |note| note.bounds = Some(geometry));
             }
             if let Err(err) = store::flush() {
-                eprintln!("[app] 几何落盘失败：{err}");
+                logerr!("[app] 几何落盘失败：{err}");
             }
         }
 
@@ -1370,7 +1372,7 @@ impl App {
         }
         if flush_style {
             if let Err(err) = store::flush() {
-                eprintln!("[app] 外观落盘失败：{err}");
+                logerr!("[app] 外观落盘失败：{err}");
             }
         }
 
@@ -1465,7 +1467,7 @@ impl App {
     fn quit(&mut self) {
         self.quitting = true;
         if let Err(err) = store::flush() {
-            eprintln!("[app] 退出前落盘失败：{err}");
+            logerr!("[app] 退出前落盘失败：{err}");
         }
         // 隐藏所有窗口 → 事件循环自然结束
         for (_, panel) in self.panels.drain() {
@@ -1498,7 +1500,7 @@ impl App {
         // 所以这里必须真的执行，不能跳过。
         let code = self.run_invocation(&invocation);
         if code != cli::EXIT_OK && !self.quitting {
-            eprintln!("[app] 转发命令返回 {code}");
+            logerr!("[app] 转发命令返回 {code}");
         }
         if invocation.exit_after_dump {
             self.quit();
@@ -1618,12 +1620,12 @@ impl App {
         // win 层与 cli 层各自汇总一次（前者判不变量、后者落盘）。两边数字对不上
         // 说明有一边漏项了——宁可吼一声，也别让脚本读到一个自相矛盾的报告。
         if outcome.passed != report.passed || outcome.total != report.total {
-            eprintln!(
+            logerr!(
                 "[app] 检查汇总不一致：win 层 {}/{}(ok={}) vs cli 层 {}/{}(ok={})",
                 outcome.passed, outcome.total, outcome.ok, report.passed, report.total, report.ok
             );
         }
-        println!(
+        logln!(
             "[app] 诊断快照：pid={} units={}，{} 张便签 / {} 个窗口",
             snap.pid,
             snap.units,
@@ -1633,7 +1635,7 @@ impl App {
 
         if with_check {
             if let Err(err) = cli::write_check_files(&dump, &report, dump_path) {
-                eprintln!("[app] 写出诊断失败：{err}");
+                logerr!("[app] 写出诊断失败：{err}");
                 return cli::EXIT_WRITE_FAILURE;
             }
             cli::console_notice(&format!(
@@ -1646,7 +1648,7 @@ impl App {
         }
 
         if let Err(err) = dump.write_to(dump_path) {
-            eprintln!("[app] 写出诊断失败：{err}");
+            logerr!("[app] 写出诊断失败：{err}");
             return cli::EXIT_WRITE_FAILURE;
         }
         cli::console_notice(&format!("诊断已导出：{}", dump_path.display()));
@@ -1677,7 +1679,7 @@ impl App {
     fn startup_ready(&self, startup: &StartupCommand) -> bool {
         let waited = startup.started_at.elapsed();
         if waited >= StartupCommand::MAX_WAIT {
-            eprintln!("[app] 等窗口就绪超时（{}ms），仍按现状执行命令", waited.as_millis());
+            logerr!("[app] 等窗口就绪超时（{}ms），仍按现状执行命令", waited.as_millis());
             return true;
         }
         if waited < StartupCommand::MIN_GRACE {
@@ -1832,7 +1834,7 @@ fn set_autostart(enabled: bool) -> bool {
     let status =
         unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_SET_VALUE, &mut key) };
     if status != ERROR_SUCCESS {
-        eprintln!("[app] 打开自启注册表项失败：{status:?}");
+        logerr!("[app] 打开自启注册表项失败：{status:?}");
         return autostart_enabled();
     }
 
@@ -1851,12 +1853,12 @@ fn set_autostart(enabled: bool) -> bool {
         };
         let status = unsafe { RegSetValueExW(key, &value, None, REG_SZ, Some(bytes)) };
         if status != ERROR_SUCCESS {
-            eprintln!("[app] 写自启注册表失败：{status:?}");
+            logerr!("[app] 写自启注册表失败：{status:?}");
         }
     } else {
         let status = unsafe { RegDeleteValueW(key, &value) };
         if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
-            eprintln!("[app] 删自启注册表失败：{status:?}");
+            logerr!("[app] 删自启注册表失败：{status:?}");
         }
     }
 
@@ -1964,7 +1966,7 @@ pub fn run(primary: ipc::Primary, invocation: Option<cli::Invocation>) -> Result
     if let Err(err) = build_tray(&app) {
         // 托盘起不来不算致命：窗口还能用，只是没有"退出程序"入口。
         // 但一定要吼出来，否则用户找不到退出方式。
-        eprintln!("[app] 托盘创建失败（不影响便签窗口）：{err}");
+        logerr!("[app] 托盘创建失败（不影响便签窗口）：{err}");
     }
 
     // 5. 恢复便签
@@ -2012,7 +2014,7 @@ pub fn run(primary: ipc::Primary, invocation: Option<cli::Invocation>) -> Result
 
     // 退出前把还没落盘的改动刷掉
     if let Err(err) = store::flush() {
-        eprintln!("[app] 退出落盘失败：{err}");
+        logerr!("[app] 退出落盘失败：{err}");
     }
     result.map_err(|err| format!("事件循环失败：{err}"))?;
     // 先取出来再返回：`Ref` 的临时值会活到函数末尾，晚于 `app` 析构，

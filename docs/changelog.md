@@ -420,3 +420,37 @@ let area = work_area_at(monitors, x, y).unwrap_or((0, 0, 1920, 1080));
    验收一律 `npm run tauri build`；`cargo check` 只证明"能编译"，不能用来验收 UI。
 2. **实例没退出就打包 → `failed to remove ...exe: 拒绝访问 (os error 5)`**。
    便签常驻托盘会锁住 exe，先从托盘点「退出应用」。
+
+## 1.0.1 修复双击弹黑框（2026-12-04）
+
+### 根因
+
+`src/main.rs` 漏了 `#![windows_subsystem = "windows"]`，PE 头 Subsystem 字段是
+`WINDOWS_CUI(3)`。Windows 给 CUI 程序分配控制台，双击必然先弹黑框。旧 Tauri 版有这行
+（`legacy/src-tauri/src/main.rs:2`），Slint 重写时漏了。
+
+```text
+1.0.0 dist\rust-sticky-notes.exe   subsystem=3  ← 弹黑框
+1.0.1 target\release\...exe        subsystem=2  ← GUI，无黑框
+```
+
+### 连带：切 GUI 子系统后 stdout 没人接了
+
+必须一起改，否则两种启动方式各坏一次：双击时 `println!` 全部丢弃（诊断失踪）；
+从 cmd 启动时句柄被继承，日志混进 `--dump > out.json` 把 JSON 弄脏。
+
+crate 内 27 处 `println!` / `eprintln!` 全部换成 `logln!` / `logerr!`，新增
+[`src/log.rs`](../src/log.rs) 统一追加到 `%APPDATA%\com.ruststicky.notes\app.log`：
+一行一条带时间戳，超过 512 KB 轮转成 `app.log.1`，写失败静默，便携模式仍写 AppData；
+另装 panic hook（release 是 `panic = "abort"`，否则崩溃现场无处可留）。
+
+`--dump` / `--check` 的完成提示保留 `AttachConsole(ATTACH_PARENT_PROCESS)`：
+从 cmd 手工执行能回显，双击安静跳过。**没有改成 MessageBox** —— 那会让
+`--exit-after-dump` 等用户点掉才退出，`scripts/check-zorder.ps1` 直接卡死。
+
+### 验证
+
+- `cargo check --release` / `cargo build --release` 通过
+- PE 头 Subsystem 实测 `2`（GUI）
+- 双击启动：进程存活、无子进程、`app.log` 正常写入
+- `--dump --out`：JSON 生成，`notes=1 windows=1`，未被日志污染

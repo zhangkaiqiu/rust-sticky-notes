@@ -21,6 +21,8 @@
 //! `--dump` 的键名严格对齐 `docs/slint-rewrite/02-contract.md` 第 4 节，一个都不能改：
 //! 回归脚本按字段名解析。
 
+use crate::log::{logerr, logln};
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
@@ -134,7 +136,7 @@ pub fn parse(argv: &[String]) -> Option<Invocation> {
             "--exit-after-dump" => invocation.exit_after_dump = true,
             "--out" => match args.next() {
                 Some(value) => invocation.out = Some(PathBuf::from(value)),
-                None => eprintln!("[diag] --out 用法：--out <路径>"),
+                None => logerr!("[diag] --out 用法：--out <路径>"),
             },
             "--set-pin" => {
                 let target = args.next().cloned();
@@ -149,12 +151,12 @@ pub fn parse(argv: &[String]) -> Option<Invocation> {
                         pinned,
                     }),
                     // 参数不完整不静默吞：脚本拼错了要一眼看到
-                    _ => eprintln!("[diag] --set-pin 用法：--set-pin <note_id|auto> <true|false>"),
+                    _ => logerr!("[diag] --set-pin 用法：--set-pin <note_id|auto> <true|false>"),
                 }
             }
             "--delete-note" => match args.next() {
                 Some(id) => invocation.commands.push(Command::DeleteNote(id.clone())),
-                None => eprintln!("[diag] --delete-note 用法：--delete-note <note_id>"),
+                None => logerr!("[diag] --delete-note 用法：--delete-note <note_id>"),
             },
             other => {
                 // 兼容 `--out=<路径>` 写法
@@ -594,14 +596,23 @@ pub fn write_check_files(
     Ok(())
 }
 
-// ---------------------------------------------------------------- 控制台
+// ---------------------------------------------------------------- 提示
 
-/// 尽力附到父进程控制台打印一行（GUI 子系统默认没有控制台）。
+/// `--check` / `--dump` 完成后的提示。
 ///
-/// 附不上就静默返回——脚本判定的依据始终是结果文件。单实例转发时命令跑在
-/// 已经脱离终端的旧进程里，这里会安静失败，属于预期。
+/// 先写 `app.log`（[`crate::log`]），再**尽力**回显到调用方终端。
+///
+/// 回显走 `AttachConsole(ATTACH_PARENT_PROCESS)` 而不是 stdout：exe 是 windows
+/// 子系统，没有自己的控制台，但父进程（cmd / PowerShell / 脚本）有。附不上
+/// （从资源管理器双击、或命令被转发给已在跑的实例）就安静返回——判定依据始终
+/// 是结果文件，不是这行字。
+///
+/// **不要改成 MessageBox**：`--exit-after-dump` 会等它点掉才退出，
+/// 脚本和回归用例会被一个模态框卡死。
 #[cfg(windows)]
 pub fn console_notice(line: &str) {
+    logln!("{line}");
+
     mod console {
         pub type Handle = *mut core::ffi::c_void;
 
@@ -645,7 +656,7 @@ pub fn console_notice(line: &str) {
 
 #[cfg(not(windows))]
 pub fn console_notice(line: &str) {
-    println!("{line}");
+    logln!("{line}");
 }
 
 // ---------------------------------------------------------------- 单实例转发用的小工具

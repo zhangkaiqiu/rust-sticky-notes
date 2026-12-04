@@ -24,6 +24,8 @@
 //! 以免数据/命令行层被 Cargo 特性牵连（`CreateMutexW` 在 `Win32_System_Threading`、
 //! `RegisterClassW` 在 `Win32_Graphics_Gdi`，都不是默认开着的）。
 
+use crate::log::logerr;
+
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -109,7 +111,7 @@ pub fn acquire(argv: &[String]) -> Acquire {
     let mutex = unsafe { CreateMutexW(core::ptr::null_mut(), false, name.as_ptr()) };
     if mutex.is_null() {
         let err = unsafe { GetLastError() };
-        eprintln!("[ipc] 创建单实例互斥体失败（按主实例继续，可能起两份）：错误码 {err}");
+        logerr!("[ipc] 创建单实例互斥体失败（按主实例继续，可能起两份）：错误码 {err}");
         let (_tx, receiver) = channel();
         return Acquire::Primary(Primary {
             mutex: core::ptr::null_mut(),
@@ -134,7 +136,7 @@ pub fn acquire(argv: &[String]) -> Acquire {
         }),
         Err(err) => {
             // 建窗口失败不该把应用卡死：降级成"没有转发能力的主实例"
-            eprintln!("[ipc] 单实例接收窗口创建失败（转发不可用）：{err}");
+            logerr!("[ipc] 单实例接收窗口创建失败（转发不可用）：{err}");
             let (_tx, receiver) = channel();
             Acquire::Primary(Primary {
                 mutex,
@@ -273,7 +275,7 @@ unsafe extern "system" fn wnd_proc(
 
 fn forward(payload: &Forwarded) -> bool {
     let Some(bytes) = encode_payload(payload) else {
-        eprintln!("[ipc] 转发命令序列化失败");
+        logerr!("[ipc] 转发命令序列化失败");
         return false;
     };
     let class = wide(WINDOW_CLASS);
@@ -302,7 +304,7 @@ fn forward(payload: &Forwarded) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(FORWARD_RETRY_MS));
     }
 
-    eprintln!("[ipc] 已有实例在运行，但找不到它的命令接收窗口，本次参数丢弃");
+    logerr!("[ipc] 已有实例在运行，但找不到它的命令接收窗口，本次参数丢弃");
     false
 }
 

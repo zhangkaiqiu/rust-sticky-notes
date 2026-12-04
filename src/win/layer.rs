@@ -39,6 +39,8 @@
 //! `TaskbarCreated` 广播 → 重新绑 owner。实测杀 explorer 后 owner 从 `132258 → 331112`
 //! 自动改绑，置顶位保持 `0x40118`。
 
+use crate::log::logerr;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -220,7 +222,7 @@ pub fn install(hwnd: HWND, note_id: String) {
 /// 只重绑 owner（`TaskbarCreated` 之后、或窗口样式被外部改动之后调）。
 pub fn rebind_owner(hwnd: HWND) {
     let Some(progman) = find_progman() else {
-        eprintln!("[desktop-bind] 找不到 Progman，跳过桌面绑定");
+        logerr!("[desktop-bind] 找不到 Progman，跳过桌面绑定");
         return;
     };
     unsafe {
@@ -341,7 +343,7 @@ unsafe fn install_hook(hwnd: HWND, note_id: String) {
         }
     } else {
         unsafe { drop(Box::from_raw(data)) };
-        eprintln!("[desktop-bind] SetWindowSubclass 失败，抗 Win+D 的激活隔离将不生效");
+        logerr!("[desktop-bind] SetWindowSubclass 失败，抗 Win+D 的激活隔离将不生效");
     }
 }
 

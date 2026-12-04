@@ -51,6 +51,16 @@ cargo build --release
 
 ⚠️ 已有实例时退出码不可信，脚本一律以结果文件内容为准。
 
+## 诊断日志
+
+release exe 是 **windows 子系统**（双击不弹 cmd 黑框），所以进程没有控制台，
+诊断信息不再走 stdout，统一追加到 `%APPDATA%\com.ruststicky.notes\app.log`
+（与 `store.json` 同目录，超过 512 KB 轮转成 `app.log.1`，只留一份）。
+便携模式下日志仍写 AppData。
+
+命令行参数（`--dump` / `--check` …）的执行结果**始终以结果文件为准**，
+从 cmd 手工执行时才会顺带回显一行提示。
+
 ## 已知限制
 
 - **Win+M 会最小化全部窗口**：owner=Progman 只能抗 Win+D，管不到系统级最小化。恢复需点任务栏或托盘。
@@ -70,6 +80,7 @@ cargo build --release
 │   └── tray.slint      # 托盘菜单
 ├── src/
 │   ├── main.rs         # 启动顺序：store → cli → ipc → backend → app
+│   ├── log.rs          # 诊断日志（GUI 子系统没有控制台，不再用 println!）
 │   ├── store.rs        # 数据层（原子落盘 / 每日备份 / v1 迁移）
 │   ├── cli.rs          # 参数解析 + dump JSON + check 报告
 │   ├── ipc.rs          # 单实例互斥体 + WM_COPYDATA 转发
