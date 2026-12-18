@@ -157,6 +157,22 @@ fn done_count(note: &store::Note) -> i32 {
     note.todos.iter().filter(|item| item.done).count() as i32
 }
 
+/// 调整待办顺序。`from` / `to` 都是移动前的最终目标下标。
+///
+/// 抽成纯函数是为了让下标边界与「保留原始 id / text / done」能被单测直接钉住。
+fn move_todo_item(todos: &mut Vec<store::TodoItem>, from: i32, to: i32) -> bool {
+    if from < 0 || to < 0 {
+        return false;
+    }
+    let (from, to) = (from as usize, to as usize);
+    if from == to || from >= todos.len() || to >= todos.len() {
+        return false;
+    }
+    let item = todos.remove(from);
+    todos.insert(to, item);
+    true
+}
+
 /// 透明度百分比文案。同样在 Rust 侧格式化——Slint 那边的数字转字符串
 /// 行为不如这边确定。
 fn opacity_label(value: f64) -> String {
@@ -679,6 +695,13 @@ impl App {
         {
             let nid = note_id.clone();
             let app = self.weak_self();
+            window.on_on_move_todo(move |from, to| {
+                app.borrow_mut().move_todo(&nid, from, to);
+            });
+        }
+        {
+            let nid = note_id.clone();
+            let app = self.weak_self();
             window.on_on_clear_done_todos(move || {
                 app.borrow_mut().clear_done_todos(&nid);
             });
@@ -823,6 +846,18 @@ impl App {
 
     fn clear_done_todos(&mut self, id: &str) {
         let _ = store::update_note(id, |note| note.todos.retain(|item| !item.done));
+        let _ = store::flush();
+        self.sync_note(id);
+    }
+
+    fn move_todo(&mut self, id: &str, from: i32, to: i32) {
+        let mut moved = false;
+        let _ = store::update_note(id, |note| {
+            moved = move_todo_item(&mut note.todos, from, to);
+        });
+        if !moved {
+            return;
+        }
         let _ = store::flush();
         self.sync_note(id);
     }
@@ -2183,4 +2218,64 @@ fn uuid_like_id() -> String {
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     format!("t{counter:x}{nanos:x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo(id: &str, text: &str, done: bool) -> store::TodoItem {
+        store::TodoItem {
+            id: id.to_string(),
+            text: text.to_string(),
+            done,
+        }
+    }
+
+    #[test]
+    fn move_todo_item_reorders_without_losing_fields() {
+        let mut todos = vec![
+            todo("a", "第一条", false),
+            todo("b", "第二条", true),
+            todo("c", "第三条", false),
+        ];
+
+        assert!(move_todo_item(&mut todos, 0, 2));
+        assert_eq!(
+            todos
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        assert_eq!(todos[2].text, "第一条");
+        assert!(!todos[2].done);
+        assert!(todos[0].done);
+
+        assert!(move_todo_item(&mut todos, 2, 0));
+        assert_eq!(
+            todos
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn move_todo_item_ignores_same_or_out_of_range_indexes() {
+        let mut todos = vec![todo("a", "A", false), todo("b", "B", false)];
+
+        assert!(!move_todo_item(&mut todos, 1, 1));
+        assert!(!move_todo_item(&mut todos, -1, 0));
+        assert!(!move_todo_item(&mut todos, 0, 2));
+        assert!(!move_todo_item(&mut todos, 2, 0));
+        assert_eq!(
+            todos
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+    }
 }

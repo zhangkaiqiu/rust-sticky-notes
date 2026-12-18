@@ -265,6 +265,7 @@ export component NoteWindow inherits Window {
     callback on-toggle-todo(index: int);
     callback on-edit-todo(index: int, text: string);
     callback on-delete-todo(index: int);
+    callback on-move-todo(from: int, to: int);
     callback on-clear-done-todos;
 
     /// 拖动中实时上报（UI 已自行更新 `split-ratio`，这里只做通知）
@@ -333,16 +334,19 @@ export component NoteWindow inherits Window {
     property <float> alpha: max(Metrics.min-opacity, min(1.0, self.card-opacity));
 
     // ---- 字号（03-visual-spec §1 的 em 表，逐条照搬）
-    /// 标题 / 「待办」标签 / 计数 / 「已保存」/「清除已完成」 = 0.625em
-    property <length> fs-label: self.font-px * 0.625;
+    /// 标题 / 「待办」标签 / 计数 / 「已保存」/「清除已完成」 = 0.75em
+    ///
+    /// 旧版 0.625em 在中档只有 10px，待办标题与「清除已完成」明显偏小。
+    /// 按用户反馈整体上调，并保留与正文、待办的层级差。
+    property <length> fs-label: self.font-px * 0.75;
     /// 正文 = 0.84375em（**必须比待办文字大**，这个层级关系要保住）
     property <length> fs-body: self.font-px * 0.84375;
-    /// 待办文字 / 添加待办输入 = 0.78125em
-    property <length> fs-todo: self.font-px * 0.78125;
-    /// 「＋」号 = 0.75em
-    property <length> fs-plus: self.font-px * 0.75;
-    /// 字号 toast = 0.6875em
-    property <length> fs-toast: self.font-px * 0.6875;
+    /// 待办文字 / 添加待办输入 = 0.8125em
+    property <length> fs-todo: self.font-px * 0.8125;
+    /// 「＋」号 = 0.8125em
+    property <length> fs-plus: self.font-px * 0.8125;
+    /// 字号 toast = 0.75em
+    property <length> fs-toast: self.font-px * 0.75;
 
     // ---- 图标尺寸（§2）
     /// 折叠箭头 = 0.875em
@@ -400,6 +404,8 @@ export component NoteWindow inherits Window {
     property <color> icon-active: self.pal.icon.transparentize(1.0 - 0.85);
     /// hover 底色：icon / (alpha × 0.09)
     property <color> hover-wash: self.pal.icon.transparentize(1.0 - self.alpha * 0.09);
+    /// 正在拖动的待办行：accent / (alpha × 0.14)
+    property <color> drag-wash: self.pal.accent.transparentize(1.0 - self.alpha * 0.14);
     /// 弱底（输入栏）：icon / (alpha × 0.05)
     property <color> subtle-bg: self.pal.icon.transparentize(1.0 - self.alpha * 0.05);
     /// 输入栏 focus：icon / (alpha × 0.08)
@@ -411,8 +417,8 @@ export component NoteWindow inherits Window {
     property <color> split-ring: self.pal.accent.transparentize(1.0 - 0.28);
     /// 完成态文字：muted / 0.62
     property <color> muted-soft: self.pal.muted.transparentize(1.0 - 0.62);
-    /// placeholder：muted / 0.5
-    property <color> placeholder-color: self.pal.muted.transparentize(1.0 - 0.5);
+    /// placeholder：muted / 0.62。原 0.5 在浅色薄荷底上接近不可见。
+    property <color> placeholder-color: self.pal.muted.transparentize(1.0 - 0.62);
 
     // ---- 滚动条（旧版 styles.css 的 ::-webkit-scrollbar）
     //
@@ -488,6 +494,10 @@ export component NoteWindow inherits Window {
     property <length> todo-head-line-h: max(0px, self.todo-head-h - 4px);
     /// 单条待办行高度：`py-[3px]` × 2 + 行高（浏览器默认 leading 1.5）
     property <length> row-h: self.fs-todo * 1.5 + 6px;
+    /// 行高的无单位值，供拖拽落点按绝对下标换算。
+    property <float> row-h-px: self.row-h / 1px;
+    /// 每行左侧拖拽手柄的宽度（保持约 18–21px 的稳定触摸热区）。
+    property <length> drag-handle-w: self.fs-todo + 6px;
     /// 添加待办输入栏高度：`py-1`(4px)×2 + 行高
     property <length> add-bar-h: self.fs-todo * 1.5 + 8px;
     /// 添加待办整块（form `pt-1 pb-2` + 输入栏）
@@ -534,6 +544,11 @@ export component NoteWindow inherits Window {
     /// 真实 y，再减掉抓取偏移就得到"分割线该在哪"。全程不做 delta 累加，
     /// 鼠标跳帧也不会漂移（旧版 split.ts 的结论）。
     property <length> grab-offset: 0px;
+
+    /// 正在拖动的待办下标；`-1` = 没有拖动。
+    property <int> drag-from: -1;
+    /// 松手后待办应落入的目标下标。
+    property <int> drag-to: -1;
 
     in-out property <MenuKind> menu-kind: MenuKind.closed;
     in-out property <Point> menu-pos: { x: 0px, y: 0px };
@@ -1051,7 +1066,7 @@ export component NoteWindow inherits Window {
                         x: 14px + max(root.todo-label-w, todo-label.preferred-width) + 4px;
                         y: 0;
                         height: root.todo-head-line-h;
-                        width: root.fs-label * 2.4;
+                        width: root.fs-label * 3.2;
                         text: root.done-count + "/" + root.todos.length;
                         color: root.faint-color;
                         font-size: root.fs-label;
@@ -1063,7 +1078,7 @@ export component NoteWindow inherits Window {
                     if root.done-count > 0 : Rectangle {
                         x: parent.width - 14px - self.width;
                         y: 0;
-                        width: root.fs-label * 5 + 10px;
+                        width: root.fs-label * 5 + 16px;
                         height: root.todo-head-line-h;
                         border-radius: 4px;
                         background: clear-touch.has-hover
@@ -1071,13 +1086,14 @@ export component NoteWindow inherits Window {
                             : transparent;
 
                         Text {
-                            x: 5px;
+                            x: 8px;
                             y: 0;
-                            width: parent.width - 10px;
+                            width: parent.width - 16px;
                             height: parent.height;
                             text: "清除已完成";
-                            color: clear-touch.has-hover ? root.pal.danger : root.faint-color;
+                            color: clear-touch.has-hover ? root.pal.danger : root.icon-button;
                             font-size: root.fs-label;
+                            font-weight: 500;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                             overflow: elide;
@@ -1133,7 +1149,9 @@ export component NoteWindow inherits Window {
                             min-height: root.row-h;
                             max-height: root.row-h;
                             preferred-height: root.row-h;
-                            background: row-touch.has-hover ? root.hover-wash : transparent;
+                            background: root.drag-from == i
+                                ? root.drag-wash
+                                : (row-touch.has-hover ? root.hover-wash : transparent);
                             border-radius: 6px;
 
                             row-touch := TouchArea {
@@ -1165,9 +1183,50 @@ export component NoteWindow inherits Window {
                             // 撑满整行高度（勾选框会被拉成竖长条）。规格表给的都是
                             // 确定像素，直接算坐标最忠实。
                             //
+                            // 拖拽手柄：三条短横线。手柄单独占左侧热区，
+                            // 不与 checkbox / 文本编辑抢指针事件。
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                width: root.drag-handle-w;
+                                height: parent.height;
+                                background: transparent;
+
+                                Rectangle {
+                                    x: (parent.width - 10px) / 2;
+                                    y: (parent.height - 1px) / 2 - 4px;
+                                    width: 10px;
+                                    height: 1px;
+                                    border-radius: 0.5px;
+                                    background: root.drag-from == i
+                                        ? root.pal.accent
+                                        : (drag-touch.has-hover ? root.title-color : root.faint-color);
+                                }
+                                Rectangle {
+                                    x: (parent.width - 10px) / 2;
+                                    y: (parent.height - 1px) / 2;
+                                    width: 10px;
+                                    height: 1px;
+                                    border-radius: 0.5px;
+                                    background: root.drag-from == i
+                                        ? root.pal.accent
+                                        : (drag-touch.has-hover ? root.title-color : root.faint-color);
+                                }
+                                Rectangle {
+                                    x: (parent.width - 10px) / 2;
+                                    y: (parent.height - 1px) / 2 + 4px;
+                                    width: 10px;
+                                    height: 1px;
+                                    border-radius: 0.5px;
+                                    background: root.drag-from == i
+                                        ? root.pal.accent
+                                        : (drag-touch.has-hover ? root.title-color : root.faint-color);
+                                }
+                            }
+
                             // checkbox：0.9375em 见方、圆角 5px、1px 边框，垂直居中
                             Rectangle {
-                                x: 1px;
+                                x: root.drag-handle-w + 2px;
                                 y: (parent.height - root.icon-btn) / 2;
                                 width: root.icon-btn;
                                 height: root.icon-btn;
@@ -1211,10 +1270,10 @@ export component NoteWindow inherits Window {
                             // 用户刚敲的内容（正是我们要的）；等 Rust 回写 `todos`
                             // 数组，repeat 会带着新数据重建行，绑定重新生效。
                             todo-input := TextInput {
-                                x: 1px + root.icon-btn + 8px;
+                                x: root.drag-handle-w + 2px + root.icon-btn + 8px;
                                 y: 0;
                                 height: parent.height;
-                                width: max(0px, parent.width - (1px + root.icon-btn + 8px)
+                                width: max(0px, parent.width - (root.drag-handle-w + 2px + root.icon-btn + 8px)
                                     - (root.icon-del + 4px) - 8px + 8px);
                                 single-line: true;
                                 vertical-alignment: center;
@@ -1306,6 +1365,74 @@ export component NoteWindow inherits Window {
                                 del-touch := TouchArea {
                                     clicked => { root.on-delete-todo(i); }
                                     mouse-cursor: pointer;
+                                }
+                            }
+
+                            // 拖动落点：向下拖画在目标行底部，向上拖画在顶部。
+                            if root.drag-from >= 0
+                                && root.drag-to == i
+                                && root.drag-from != i : Rectangle {
+                                x: root.drag-handle-w + 2px;
+                                y: root.drag-from < i ? parent.height - 2px : 0px;
+                                width: max(0px, parent.width - root.drag-handle-w - 6px);
+                                height: 2px;
+                                border-radius: 1px;
+                                background: root.pal.accent;
+                            }
+
+                            // 手柄的 TouchArea 最后声明，保证在视觉线条之上。
+                            drag-touch := TouchArea {
+                                x: 0;
+                                y: 0;
+                                width: root.drag-handle-w;
+                                height: parent.height;
+                                mouse-cursor: root.drag-from == i
+                                    ? MouseCursor.grabbing
+                                    : MouseCursor.grab;
+
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left
+                                        && event.kind == PointerEventKind.down) {
+                                        root.drag-from = i;
+                                        root.drag-to = i;
+                                    } else if (root.drag-from == i
+                                        && event.kind == PointerEventKind.up) {
+                                        let from = root.drag-from;
+                                        let to = root.drag-to;
+                                        root.drag-from = -1;
+                                        root.drag-to = -1;
+                                        if (from != to) {
+                                            root.on-move-todo(from, to);
+                                        }
+                                    } else if (event.kind == PointerEventKind.cancel) {
+                                        root.drag-from = -1;
+                                        root.drag-to = -1;
+                                    } else if (event.button == PointerEventButton.right
+                                        && event.kind == PointerEventKind.down) {
+                                        root.drag-from = -1;
+                                        root.drag-to = -1;
+                                        root.menu-kind = MenuKind.editing;
+                                        root.menu-pos = root.clamp-menu({
+                                            x: self.mouse-x + 6px,
+                                            y: root.todo-list-top
+                                                + todo-flick.content-y
+                                                + i * root.row-h
+                                                + self.mouse-y,
+                                        });
+                                    }
+                                }
+
+                                moved => {
+                                    if (root.drag-from >= 0 && root.todos.length > 0) {
+                                        // `mouse-y` 相对被按下的原始手柄；即使列表滚动，
+                                        // 它与 `i * row-h` 相加仍是内容坐标，无需累加 delta。
+                                        // 指针落在哪一行，就把它作为目标行；
+                                        // 向下拖时落点线画在目标行底部，向上拖时画在顶部。
+                                        let slot = floor(
+                                            (i * root.row-h-px + self.mouse-y / 1px)
+                                                / root.row-h-px);
+                                        root.drag-to = min(root.todos.length - 1, max(0, slot));
+                                    }
                                 }
                             }
                         }
